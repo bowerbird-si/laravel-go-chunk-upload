@@ -20,11 +20,13 @@ import (
 // DiskStore adapts a Laravel for Go [*storage.Disk] to [chunkupload.Store],
 // confining every operation strictly beneath the configured chunks directory.
 //
-// DiskStore serializes uploads with an in-process per-key lock table (suitable
-// for single-process deployments on remote disks such as S3). For local disks
-// registered with [Package], [StorageFrom] automatically uses
-// [chunkupload.LocalStore] to enforce verified symlink-free containment,
-// atomic rmdir pruning, and cross-process advisory file locks on Unix.
+// DiskStore serializes uploads with a per-instance in-process lock table
+// (suitable for single-process deployments on remote disks such as S3; direct
+// callers of [NewDiskStore] must share one DiskStore instance per storage root
+// to share that lock table). For local disks registered with [Package],
+// [StorageFrom] automatically uses [chunkupload.LocalStore] to enforce verified
+// symlink-free containment, atomic rmdir pruning, and cross-process advisory
+// file locks on Unix.
 type DiskStore struct {
 	disk      *storage.Disk
 	chunksDir string
@@ -411,15 +413,21 @@ func copyBounded(dst io.Writer, src io.Reader, limit int64) (int64, bool, error)
 	if n < limit {
 		return n, false, nil
 	}
+	const maxEmptyReads = 100
 	var probe [1]byte
-	extra, readErr := src.Read(probe[:])
-	if extra > 0 {
-		return n, true, nil
+	for range maxEmptyReads {
+		extra, readErr := src.Read(probe[:])
+		if extra > 0 {
+			return n, true, nil
+		}
+		if errors.Is(readErr, io.EOF) {
+			return n, false, nil
+		}
+		if readErr != nil {
+			return n, false, readErr
+		}
 	}
-	if errors.Is(readErr, io.EOF) {
-		return n, false, nil
-	}
-	return n, false, readErr
+	return n, false, io.ErrNoProgress
 }
 
 // sanitizedStoreError exposes a stable, path-free Error() string while

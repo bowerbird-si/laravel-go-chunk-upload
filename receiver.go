@@ -356,9 +356,13 @@ func (r *FileReceiver) Receive(ctx context.Context) (*SaveResult, error) {
 		return nil, newError(ErrMissingFile, "receive", "the request is missing a file", http.StatusBadRequest, nil)
 	}
 
-	// Never let a present but malformed Content-Range header silently succeed as a single upload.
-	if r.handler.Kind() == HandlerSingle && strings.TrimSpace(r.req.Header(HeaderContentRange)) != "" {
-		return nil, newError(ErrInvalidContentRange, "receive", "malformed Content-Range header", http.StatusRequestedRangeNotSatisfiable, nil)
+	// Never let ANY present malformed or empty Content-Range header succeed on Receive(),
+	// regardless of whether detection fell back to SingleUpload or matched another protocol.
+	// HandlerFactory.DetectKind still preserves PHP's fallback fixture for detection calls.
+	if r.req.HasHeader(HeaderContentRange) {
+		if _, err := ParseContentRange(r.req.Header(HeaderContentRange)); err != nil {
+			return nil, err
+		}
 	}
 
 	limits := r.cfg.Limits
@@ -455,6 +459,7 @@ type uploadManifest struct {
 	LastChunk        int            `json:"last_chunk"`
 	ChunkCount       int            `json:"chunk_count"`
 	ReceivedBytes    int64          `json:"received_bytes"`
+	FirstChunkDigest string         `json:"first_chunk_digest,omitempty"`
 	Parts            map[int]int64  `json:"parts,omitempty"`
 	PartDigests      map[int]string `json:"part_digests,omitempty"`
 	Completed        bool           `json:"completed"`
@@ -463,7 +468,25 @@ type uploadManifest struct {
 	FinalSize        int64          `json:"final_size,omitempty"`
 }
 
-func loadManifest(ctx context.Context, store Store, metaRel string) (uploadManifest, bool, error) {
+// manifestByteBudget computes a bounded manifest size ceiling proportional to
+// maxChunks so all configured uploads up to HardMaxChunks (100,000) fit cleanly.
+func manifestByteBudget(maxChunks int) int64 {
+	const minCap int64 = 256 << 10 // 256 KiB
+	const maxCap int64 = 16 << 20  // 16 MiB (comfortably fits 100,000 parts + SHA-256 digests)
+	if maxChunks <= 0 {
+		return minCap
+	}
+	budget := int64(maxChunks)*160 + 4096
+	if budget < minCap {
+		return minCap
+	}
+	if budget > maxCap {
+		return maxCap
+	}
+	return budget
+}
+
+func loadManifest(ctx context.Context, store Store, metaRel string, maxBytes int64) (uploadManifest, bool, error) {
 	rc, err := store.Open(ctx, metaRel)
 	if errors.Is(err, fs.ErrNotExist) {
 		return uploadManifest{}, false, nil
@@ -474,7 +497,7 @@ func loadManifest(ctx context.Context, store Store, metaRel string) (uploadManif
 	defer rc.Close()
 
 	var buf bytes.Buffer
-	_, exceeded, readErr := copyBounded(&buf, rc, 256<<10)
+	_, exceeded, readErr := copyBounded(&buf, rc, maxBytes)
 	if readErr != nil {
 		return uploadManifest{}, false, newError(ErrChunkSave, "state", "failed to read upload state", http.StatusInternalServerError, readErr)
 	}
@@ -494,13 +517,13 @@ func loadManifest(ctx context.Context, store Store, metaRel string) (uploadManif
 	return st, true, nil
 }
 
-func saveManifest(ctx context.Context, store Store, metaRel string, st uploadManifest) error {
+func saveManifest(ctx context.Context, store Store, metaRel string, st uploadManifest, maxBytes int64) error {
 	st.Version = 1
 	data, err := json.Marshal(st)
 	if err != nil {
 		return newError(ErrChunkSave, "state", "failed to encode upload state", http.StatusInternalServerError, err)
 	}
-	_, err = store.WriteAtomic(ctx, metaRel, bytes.NewReader(data), 256<<10)
+	_, err = store.WriteAtomic(ctx, metaRel, bytes.NewReader(data), maxBytes)
 	return err
 }
 
@@ -551,44 +574,63 @@ func (r *FileReceiver) saveSequential(ctx context.Context) (*SaveResult, error) 
 	}
 
 	declTotal, hasDeclTotal := r.handler.DeclaredTotalSize()
+	manifestCap := manifestByteBudget(limits.MaxChunks)
 
 	var state uploadManifest
 	if r.handler.IsFirstChunk() {
-		existing, exists, loadErr := loadManifest(ctx, store, metaRel)
+		existing, exists, loadErr := loadManifest(ctx, store, metaRel, manifestCap)
 		if loadErr != nil {
 			return nil, loadErr
 		}
 		if exists {
-			if existing.Completed {
-				return nil, newError(ErrAlreadyMerged, "save", "upload has already been merged", http.StatusConflict, nil)
-			}
-			if existing.HandlerKind != r.handler.Kind() {
-				return nil, newError(ErrInvalidChunkParams, "save", "handler kind conflicts with active upload", http.StatusBadRequest, nil)
-			}
-			// Idempotently accept an identical retry of the first chunk without overwriting state.
-			if existing.ChunkCount == 1 && existing.PartDigests[1] != "" && existing.PartDigests[1] == chunkDigest &&
+			matchesMeta := existing.HandlerKind == r.handler.Kind() &&
 				(!isContentRange || existing.DeclaredTotal == cr.Total) &&
-				(isContentRange || existing.TotalChunks == r.handler.TotalChunks()) {
-				return &SaveResult{
-					finished: false,
-					handler:  r.handler,
-					cfg:      r.cfg,
-					storage:  r.storage,
-					chunk:    r.req.File,
-				}, nil
-			}
-			if isContentRange {
-				return nil, newError(ErrInvalidContentRange, "save", "conflicting offset-zero chunk for active upload", http.StatusRequestedRangeNotSatisfiable, nil)
-			}
-			// Sequential chunk-indexed protocols without client upload UUIDs (such as Plupload)
-			// allow restarting an incomplete upload from chunk 0; clear only incomplete parts
-			// under uploadDirRel (never touching any previously merged generation file).
-			uploadDirRel, dirErr := layout.DirectoryForKey(uploadKey)
-			if dirErr != nil {
-				return nil, dirErr
-			}
-			if delErr := store.DeleteDirAll(ctx, uploadDirRel); delErr != nil {
-				return nil, newError(ErrChunkSave, "save", "failed to reset incomplete upload directory", http.StatusInternalServerError, delErr)
+				(isContentRange || (existing.TotalChunks == r.handler.TotalChunks() &&
+					(!existing.HasDeclaredTotal || !hasDeclTotal || existing.DeclaredTotal == declTotal)))
+
+			if existing.Completed {
+				// Sequential protocols have no client upload UUID, so distinguish an
+				// identical retry of the already-finished upload (ErrAlreadyMerged) from
+				// a legitimate repeat upload of different file content (fresh immutable generation).
+				if existing.FirstChunkDigest != "" && existing.FirstChunkDigest == chunkDigest && matchesMeta {
+					return nil, newError(ErrAlreadyMerged, "save", "upload has already been merged", http.StatusConflict, nil)
+				}
+				// Start a brand-new generation; the previously returned SavedFile remains
+				// untouched at its own immutable generation path.
+			} else {
+				if existing.HandlerKind != r.handler.Kind() {
+					return nil, newError(ErrInvalidChunkParams, "save", "handler kind conflicts with active upload", http.StatusBadRequest, nil)
+				}
+				// Idempotently accept an identical retry of the first chunk regardless of
+				// how many subsequent chunks have already been committed.
+				firstDigest := existing.FirstChunkDigest
+				if firstDigest == "" {
+					firstDigest = existing.PartDigests[1]
+				}
+				if firstDigest != "" && firstDigest == chunkDigest && matchesMeta {
+					return &SaveResult{
+						finished: false,
+						handler:  r.handler,
+						cfg:      r.cfg,
+						storage:  r.storage,
+						chunk:    r.req.File,
+					}, nil
+				}
+				// Only Plupload allows restarting an incomplete upload from chunk 0 with
+				// new payload bytes (matching PHP's save-plupload-sequential-with-restart).
+				// Remove only package-owned state and numbered parts, never arbitrary files.
+				if r.handler.Kind() != HandlerChunksInRequest {
+					if isContentRange {
+						return nil, newError(ErrInvalidContentRange, "save", "conflicting offset-zero chunk for active upload", http.StatusRequestedRangeNotSatisfiable, nil)
+					}
+					return nil, newError(ErrInvalidChunkParams, "save", "conflicting first chunk for active upload", http.StatusBadRequest, nil)
+				}
+				for idx := range existing.Parts {
+					if p, pErr := layout.PartPathForKey(uploadKey, idx); pErr == nil {
+						_ = store.Delete(ctx, p)
+					}
+				}
+				_ = store.Delete(ctx, metaRel)
 			}
 		}
 		state = uploadManifest{
@@ -597,6 +639,7 @@ func (r *FileReceiver) saveSequential(ctx context.Context) (*SaveResult, error) 
 			TotalChunks:      r.handler.TotalChunks(),
 			HasDeclaredTotal: hasDeclTotal,
 			DeclaredTotal:    declTotal,
+			FirstChunkDigest: chunkDigest,
 			Parts:            make(map[int]int64),
 			PartDigests:      make(map[int]string),
 		}
@@ -606,7 +649,7 @@ func (r *FileReceiver) saveSequential(ctx context.Context) (*SaveResult, error) 
 		}
 	} else {
 		var exists bool
-		state, exists, err = loadManifest(ctx, store, metaRel)
+		state, exists, err = loadManifest(ctx, store, metaRel, manifestCap)
 		if err != nil {
 			return nil, err
 		}
@@ -686,7 +729,7 @@ func (r *FileReceiver) saveSequential(ctx context.Context) (*SaveResult, error) 
 		state.CompletedAt = r.storage.now().UTC()
 		state.MergedPath = mergedRel
 		state.FinalSize = newTotal
-		if err := saveManifest(ctx, store, metaRel, state); err != nil {
+		if err := saveManifest(ctx, store, metaRel, state, manifestCap); err != nil {
 			_ = store.Delete(ctx, mergedRel)
 			return nil, err
 		}
@@ -757,7 +800,7 @@ func (r *FileReceiver) saveSequential(ctx context.Context) (*SaveResult, error) 
 		state.FinalSize = mergedSize
 		state.Parts = nil
 		state.PartDigests = nil
-		if err := saveManifest(ctx, store, metaRel, state); err != nil {
+		if err := saveManifest(ctx, store, metaRel, state, manifestCap); err != nil {
 			_ = store.Delete(ctx, mergedRel)
 			return nil, err
 		}
@@ -782,7 +825,7 @@ func (r *FileReceiver) saveSequential(ctx context.Context) (*SaveResult, error) 
 		}, nil
 	}
 
-	if err := saveManifest(ctx, store, metaRel, state); err != nil {
+	if err := saveManifest(ctx, store, metaRel, state, manifestCap); err != nil {
 		return nil, err
 	}
 
@@ -846,7 +889,8 @@ func (r *FileReceiver) saveParallel(ctx context.Context) (*SaveResult, error) {
 		return nil, err
 	}
 
-	state, exists, err := loadManifest(ctx, store, metaRel)
+	manifestCap := manifestByteBudget(limits.MaxChunks)
+	state, exists, err := loadManifest(ctx, store, metaRel, manifestCap)
 	if err != nil {
 		unlock()
 		return nil, err
@@ -887,22 +931,24 @@ func (r *FileReceiver) saveParallel(ctx context.Context) (*SaveResult, error) {
 		}
 	}
 
-	// Account for EVERY committed part in the manifest AND on disk (never filtering by request totalChunks).
+	// The manifest is authoritative for merge eligibility. Remove any unmanifested
+	// numbered part files left behind by an interrupted write so unverified bytes
+	// can neither bypass quotas nor enter a merge.
 	diskParts, listErr := listAllPartsUnfiltered(ctx, store, uploadDirRel)
 	if listErr != nil {
 		unlock()
 		return nil, listErr
 	}
 	for idx, m := range diskParts {
-		if _, ok := state.Parts[idx]; !ok {
-			state.Parts[idx] = m.Size
+		if _, manifested := state.Parts[idx]; !manifested {
+			_ = store.Delete(ctx, m.Path)
 		}
 	}
 
 	var existingBytes int64
 	for idx, sz := range state.Parts {
 		if idx == chunkIndex {
-			continue // replacing this chunk index on retry
+			continue // replacing or restoring this chunk index on retry
 		}
 		if sz > limits.MaxTotalSize-existingBytes {
 			unlock()
@@ -915,18 +961,24 @@ func (r *FileReceiver) saveParallel(ctx context.Context) (*SaveResult, error) {
 		return nil, newError(ErrTotalSizeExceeded, "parallel-save", fmt.Sprintf("accumulated upload size exceeds maximum %d bytes", limits.MaxTotalSize), http.StatusRequestEntityTooLarge, nil)
 	}
 
-	// Reject conflicting replacement of an already-committed part; allow identical retries idempotently.
-	identicalRetry := false
+	// Reject conflicting replacement of an already-committed part; allow identical
+	// retries idempotently, restoring the part file on disk if it was cleaned up.
+	skipDiskWrite := false
 	if prevDigest, existed := state.PartDigests[chunkIndex]; existed && prevDigest != "" {
 		if prevDigest != chunkDigest {
 			unlock()
 			return nil, newError(ErrInvalidChunkParams, "parallel-save", fmt.Sprintf("conflicting payload for already-stored chunk %d", chunkIndex), http.StatusConflict, nil)
 		}
-		identicalRetry = true
+		if _, statErr := store.Stat(ctx, partRel); statErr == nil {
+			skipDiskWrite = true
+		} else if !errors.Is(statErr, fs.ErrNotExist) {
+			unlock()
+			return nil, newError(ErrChunkSave, "parallel-save", "failed to inspect existing chunk part", http.StatusInternalServerError, statErr)
+		}
 	}
 
-	if !identicalRetry {
-		// Atomically write this chunk part into the upload directory.
+	if !skipDiskWrite {
+		// Atomically write (or restore) this chunk part into the upload directory.
 		src, err := os.Open(chunkTempPath)
 		if err != nil {
 			unlock()
@@ -945,8 +997,8 @@ func (r *FileReceiver) saveParallel(ctx context.Context) (*SaveResult, error) {
 	state.Parts[chunkIndex] = chunkSize
 	state.PartDigests[chunkIndex] = chunkDigest
 	state.ReceivedBytes = existingBytes + chunkSize
-	if !identicalRetry {
-		if err := saveManifest(ctx, store, metaRel, state); err != nil {
+	if !skipDiskWrite {
+		if err := saveManifest(ctx, store, metaRel, state, manifestCap); err != nil {
 			_ = store.Delete(ctx, partRel)
 			unlock()
 			return nil, err
@@ -1030,9 +1082,11 @@ func (r *FileReceiver) saveParallel(ctx context.Context) (*SaveResult, error) {
 
 		unlock, err := store.Lock(ctx, uploadKey)
 		if err != nil {
+			// Roll back uncommitted final part if polling lock acquisition was cancelled or failed.
+			r.rollbackTimedOutFinalPart(context.Background(), uploadKey, metaRel, partRel, chunkIndex)
 			return nil, err
 		}
-		curState, curExists, loadErr := loadManifest(ctx, store, metaRel)
+		curState, curExists, loadErr := loadManifest(ctx, store, metaRel, manifestCap)
 		if loadErr != nil {
 			unlock()
 			return nil, loadErr
@@ -1087,7 +1141,8 @@ func (r *FileReceiver) rollbackTimedOutFinalPart(_ context.Context, uploadKey, m
 	}
 	defer unlock()
 
-	st, exists, err := loadManifest(rollbackCtx, store, metaRel)
+	capBytes := manifestByteBudget(r.cfg.Limits.MaxChunks)
+	st, exists, err := loadManifest(rollbackCtx, store, metaRel, capBytes)
 	if err != nil || !exists || st.Completed {
 		return
 	}
@@ -1099,7 +1154,7 @@ func (r *FileReceiver) rollbackTimedOutFinalPart(_ context.Context, uploadKey, m
 			st.ReceivedBytes = 0
 		}
 		_ = store.Delete(rollbackCtx, partRel)
-		_ = saveManifest(rollbackCtx, store, metaRel, st)
+		_ = saveManifest(rollbackCtx, store, metaRel, st, capBytes)
 	}
 }
 
@@ -1166,7 +1221,8 @@ func (r *FileReceiver) mergeParallelLocked(
 	state.MergedPath = mergedRel
 	state.FinalSize = mergedSize
 	state.Parts = nil
-	if err := saveManifest(ctx, store, metaRel, state); err != nil {
+	state.PartDigests = nil
+	if err := saveManifest(ctx, store, metaRel, state, manifestByteBudget(limits.MaxChunks)); err != nil {
 		_ = store.Delete(ctx, mergedRel)
 		return nil, err
 	}

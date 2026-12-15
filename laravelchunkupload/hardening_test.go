@@ -299,3 +299,37 @@ type failingReader struct{}
 func (failingReader) Read([]byte) (int, error) {
 	return 0, &os.PathError{Op: "read", Path: "/secret/raw/path", Err: os.ErrPermission}
 }
+
+func TestRecheckApplyRequestLimitsPreservesZeroAndGetProbeSkipsBody(t *testing.T) {
+	t.Parallel()
+	cfg := laravelchunkupload.DefaultConfig()
+	cfg.Limits.MaxChunkSize = 512
+
+	// Explicit 0 limits must NEVER be raised by ApplyRequestLimits.
+	reqZero := web.NewRequest(httptest.NewRequest(http.MethodPost, "/upload", nil))
+	reqZero.SetLimits(web.Limits{Body: 0, Uploads: 0, Fields: 0, Files: 0})
+	laravelchunkupload.ApplyRequestLimits(reqZero, cfg)
+	gotZero := reqZero.Limits()
+	if gotZero.Body != 0 || gotZero.Uploads != 0 || gotZero.Fields != 0 || gotZero.Files != 0 {
+		t.Fatalf("ApplyRequestLimits raised explicit zero limits: %+v", gotZero)
+	}
+
+	// Negative (web.NoLimit) limits MUST be tightened to finite package caps.
+	reqUnlim := web.NewRequest(httptest.NewRequest(http.MethodPost, "/upload", nil))
+	reqUnlim.SetLimits(web.Limits{Body: web.NoLimit, Uploads: web.NoLimit, Fields: web.NoLimit, Files: web.NoLimit})
+	laravelchunkupload.ApplyRequestLimits(reqUnlim, cfg)
+	gotUnlim := reqUnlim.Limits()
+	if gotUnlim.Files != 1 || gotUnlim.Fields != 128 || gotUnlim.Uploads != 512+(1<<20) || gotUnlim.Body != 1<<20 {
+		t.Fatalf("ApplyRequestLimits did not tighten NoLimit properly: %+v", gotUnlim)
+	}
+
+	// GET HasChunk probe reads only headers/query and does not bind a multipart/form body.
+	app, _ := newTestApp(t, nil)
+	getReq := httptest.NewRequest(http.MethodGet, "/api/upload?resumableIdentifier=get-only&resumableChunkNumber=1&resumableTotalChunks=2&resumableFilename=a.bin", strings.NewReader("not-valid-multipart"))
+	getReq.Header.Set("Content-Type", "multipart/form-data; boundary=missing")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, getReq)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("GET probe with raw body status = %d, want 204; body=%s", rec.Code, rec.Body.String())
+	}
+}

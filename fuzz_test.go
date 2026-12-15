@@ -158,7 +158,7 @@ func FuzzHandlerFactoryDetect(f *testing.F) {
 	// Dropzone, Resumable.js, Flow.js, SingleUpload) is exercised independently.
 	f.Add(uint8(0x01), "bytes 0-10/20", "0", "2", "uuid-1", "10", "10")        // Content-Range
 	f.Add(uint8(0x02), "", "0", "2", "", "", "")                               // Plupload
-	f.Add(uint8(0x04), "", "1", "3", "", "", "")                               // simple-uploader (chunks/chunk_number)
+	f.Add(uint8(0x04), "", "1", "3", "", "", "")                               // simple-uploader (chunkNumber/totalChunks)
 	f.Add(uint8(0x08), "", "0", "20", "", "10", "10")                          // ng-file-upload
 	f.Add(uint8(0x10), "", "0", "2", "dz-uuid-1", "", "")                      // Dropzone
 	f.Add(uint8(0x20), "", "1", "3", "resumable-id-1", "", "")                 // Resumable.js
@@ -181,8 +181,8 @@ func FuzzHandlerFactoryDetect(f *testing.F) {
 			params["chunks"] = numB
 		}
 		if mask&0x04 != 0 {
-			params["chunk_number"] = numA
-			params["chunks"] = numB
+			params["chunkNumber"] = numA
+			params["totalChunks"] = numB
 		}
 		if mask&0x08 != 0 {
 			params["_chunkNumber"] = numA

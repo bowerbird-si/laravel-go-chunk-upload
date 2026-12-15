@@ -21,8 +21,11 @@ const multipartOverheadBytes int64 = 1 << 20 // 1 MiB for multipart headers and 
 // parsing so oversized chunk requests are rejected by the framework before
 // staging large files on disk.
 //
-// It caps Uploads at cfg.Limits.MaxChunkSize + 1 MiB (never loosening an already
-// tighter route limit), Files at 1, Fields at 128, and non-file Body at 1 MiB.
+// In Laravel for Go's [web.Limits], negative values (such as [web.NoLimit])
+// mean unlimited while zero is an explicit enforceable limit. ApplyRequestLimits
+// preserves zero and any already-tighter route limits, tightening only unlimited
+// (< 0) or looser caps to MaxChunkSize + 1 MiB (Uploads), 1 (Files), 128 (Fields),
+// and 1 MiB (Body).
 func ApplyRequestLimits(r *web.Request, cfg Config) {
 	if r == nil {
 		return
@@ -32,16 +35,16 @@ func ApplyRequestLimits(r *web.Request, cfg Config) {
 	if maxUploads <= 0 || cfg.Limits.MaxChunkSize > chunkupload.HardMaxByteLimit-multipartOverheadBytes {
 		maxUploads = chunkupload.HardMaxByteLimit
 	}
-	if lim.Uploads <= 0 || lim.Uploads > maxUploads {
+	if lim.Uploads < 0 || lim.Uploads > maxUploads {
 		lim.Uploads = maxUploads
 	}
-	if lim.Files <= 0 || lim.Files > 1 {
+	if lim.Files < 0 || lim.Files > 1 {
 		lim.Files = 1
 	}
-	if lim.Fields <= 0 || lim.Fields > 128 {
+	if lim.Fields < 0 || lim.Fields > 128 {
 		lim.Fields = 128
 	}
-	if lim.Body <= 0 || lim.Body > multipartOverheadBytes {
+	if lim.Body < 0 || lim.Body > multipartOverheadBytes {
 		lim.Body = multipartOverheadBytes
 	}
 	r.SetLimits(lim)
@@ -213,17 +216,58 @@ func HasChunk(r *web.Request, originalName string) (bool, error) {
 
 // HasChunkForOwner checks whether the chunk described by r has already been
 // stored for an upload bound to ownerID (matching [chunkupload.WithOwnerID]).
+//
+// For GET and HEAD requests, HasChunkForOwner reads only headers and URL query
+// parameters without binding a request body; for other methods it applies
+// package request limits via [ApplyRequestLimits] before reading form fields.
 func HasChunkForOwner(r *web.Request, originalName, ownerID string) (bool, error) {
+	if r == nil {
+		return false, chunkupload.ErrMissingFile
+	}
 	cs, err := StorageFrom(r)
 	if err != nil {
 		return false, err
 	}
-	req, err := ExtractRequest(r, "")
+	var req *chunkupload.Request
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		req, err = extractHeadersAndQuery(r)
+	} else {
+		ApplyRequestLimits(r, ConfigFrom(r))
+		req, err = ExtractRequest(r, "")
+	}
 	if err != nil {
 		return false, err
 	}
 	req.OwnerID = ownerID
 	return chunkupload.HasChunk(r.Context(), req, originalName, cs, FactoryFrom(r))
+}
+
+func extractHeadersAndQuery(r *web.Request) (*chunkupload.Request, error) {
+	if vals := r.Header.Values(chunkupload.HeaderContentRange); len(vals) > 1 {
+		return nil, fmt.Errorf("%w: duplicate Content-Range headers", chunkupload.ErrInvalidContentRange)
+	}
+	req := &chunkupload.Request{
+		Headers:   make(map[string]string, len(r.Header)),
+		Params:    make(map[string]string),
+		ClientIP:  r.IP(),
+		UserAgent: r.Header.Get("User-Agent"),
+	}
+	for k, vals := range r.Header {
+		if len(vals) > 0 {
+			req.Headers[strings.ToLower(k)] = vals[0]
+		}
+	}
+	if r.HasSession() {
+		req.SessionID = r.Session().ID()
+	}
+	if r.URL != nil {
+		for k, vals := range r.URL.Query() {
+			if len(vals) > 0 {
+				req.Params[k] = vals[len(vals)-1]
+			}
+		}
+	}
+	return req, nil
 }
 
 // Response builds a JSON [*web.Response] matching the response shape expected

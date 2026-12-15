@@ -115,11 +115,12 @@ func CleanRelativePath(p string, allowRoot bool) (string, error) {
 // baseDir is verified with Lstat so planted symlinks cannot redirect chunk
 // operations outside baseDir.
 //
-// On Unix platforms, Lock combines a fixed 256-stripe in-process mutex table
+// On Unix platforms, Lock combines a fixed 256-stripe in-process semaphore
 // with persistent flock stripe files (.locks/00.lock..ff.lock) that are never
 // unlinked, serializing concurrent goroutines and separate OS processes sharing
 // the same chunks root. On non-Unix platforms, Lock serializes goroutines within
-// one process only (single-process deployment).
+// a single LocalStore instance only; callers on non-Unix hosts must share one
+// LocalStore instance per storage root for single-process serialization.
 type LocalStore struct {
 	baseDir   string
 	chunksDir string
@@ -163,48 +164,49 @@ func (s *LocalStore) RootDir() string {
 	return s.rootDir
 }
 
-// openRoot opens baseDir with os.Root, verifies with Lstat that no path component
-// of chunksDir is a symlink (creating missing segments inside baseRoot when
-// create is true), and returns an os.Root anchored at chunksDir.
+// openRoot opens baseDir with os.Root and walks each segment of chunksDir by
+// opening each child relative to its verified parent handle via (*os.Root).OpenRoot
+// (no-follow directory openat semantics), preventing symlink substitution races
+// between verification and open.
 func (s *LocalStore) openRoot(create bool) (*os.Root, error) {
 	if create {
 		if err := os.MkdirAll(s.baseDir, 0o700); err != nil {
 			return nil, newError(ErrChunkSave, "local-store", "failed to create base directory", http.StatusInternalServerError, err)
 		}
 	}
-	baseRoot, err := os.OpenRoot(s.baseDir)
+	curRoot, err := os.OpenRoot(s.baseDir)
 	if err != nil {
 		return nil, err
 	}
-	defer baseRoot.Close()
 
-	segs := strings.Split(s.chunksDir, "/")
-	cur := ""
-	for _, seg := range segs {
-		if cur == "" {
-			cur = seg
-		} else {
-			cur = cur + "/" + seg
-		}
-		info, lstatErr := baseRoot.Lstat(cur)
-		if errors.Is(lstatErr, fs.ErrNotExist) {
+	for _, seg := range strings.Split(s.chunksDir, "/") {
+		nextRoot, openErr := curRoot.OpenRoot(seg)
+		if errors.Is(openErr, fs.ErrNotExist) {
 			if !create {
+				_ = curRoot.Close()
 				return nil, fs.ErrNotExist
 			}
-			if mkErr := baseRoot.Mkdir(cur, 0o700); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+			if mkErr := curRoot.Mkdir(seg, 0o700); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+				_ = curRoot.Close()
 				return nil, newError(ErrChunkSave, "local-store", "failed to create chunks directory", http.StatusInternalServerError, mkErr)
 			}
-			info, lstatErr = baseRoot.Lstat(cur)
+			nextRoot, openErr = curRoot.OpenRoot(seg)
 		}
-		if lstatErr != nil {
-			return nil, lstatErr
+		if openErr != nil {
+			if info, lerr := curRoot.Lstat(seg); lerr == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir()) {
+				_ = curRoot.Close()
+				return nil, newError(ErrInvalidPath, "local-store", "chunks directory component is a symlink or non-directory", http.StatusInternalServerError, openErr)
+			}
+			_ = curRoot.Close()
+			if errors.Is(openErr, fs.ErrNotExist) {
+				return nil, fs.ErrNotExist
+			}
+			return nil, newError(ErrInvalidPath, "local-store", "failed to open chunks directory component safely", http.StatusInternalServerError, openErr)
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return nil, newError(ErrInvalidPath, "local-store", "chunks directory component is a symlink or non-directory", http.StatusInternalServerError, nil)
-		}
+		_ = curRoot.Close()
+		curRoot = nextRoot
 	}
-
-	return baseRoot.OpenRoot(s.chunksDir)
+	return curRoot, nil
 }
 
 // WriteAtomic implements [Store].
@@ -975,6 +977,7 @@ func (cs *ChunkStorage) Clear(ctx context.Context) (ClearResult, error) {
 		dir := path.Dir(cand.Path)
 		if dir != "." && dir != "" {
 			if isRecognizedUploadDir(dir) {
+				cs.reconcileManifestAfterPartDeleteLocked(ctx, dir, path.Base(cand.Path))
 				_ = cs.cleanupOrphanStateLocked(ctx, dir, cutoff)
 			}
 			_ = cs.DeleteEmptyDirectories(ctx, dir)
@@ -1002,6 +1005,40 @@ func (cs *ChunkStorage) Clear(ctx context.Context) (ClearResult, error) {
 	}
 
 	return res, nil
+}
+
+func (cs *ChunkStorage) reconcileManifestAfterPartDeleteLocked(ctx context.Context, relDir, baseName string) {
+	stem := strings.TrimSuffix(baseName, "."+ChunkExtension)
+	if !isAllASCIIDigits(stem) {
+		return
+	}
+	idx, err := strconv.Atoi(stem)
+	if err != nil || idx < 1 || idx > HardMaxChunks {
+		return
+	}
+	metaRel := relDir + "/.state"
+	capBytes := manifestByteBudget(cs.cfg.Limits.MaxChunks)
+	st, exists, err := loadManifest(ctx, cs.store, metaRel, capBytes)
+	if err != nil || !exists || st.Completed {
+		return
+	}
+	_, hadPart := st.Parts[idx]
+	_, hadDigest := st.PartDigests[idx]
+	if !hadPart && !hadDigest {
+		return
+	}
+	delete(st.Parts, idx)
+	delete(st.PartDigests, idx)
+	var sum int64
+	for _, sz := range st.Parts {
+		sum += sz
+	}
+	st.ReceivedBytes = sum
+	if len(st.Parts) == 0 {
+		_ = cs.store.Delete(ctx, metaRel)
+		return
+	}
+	_ = saveManifest(ctx, cs.store, metaRel, st, capBytes)
 }
 
 func (cs *ChunkStorage) cleanupOrphanStateLocked(ctx context.Context, relDir string, cutoff time.Time) error {

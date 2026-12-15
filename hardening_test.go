@@ -3,6 +3,7 @@ package chunkupload_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -985,5 +986,544 @@ func TestErrorStringSanitizesUnderlyingOSPath(t *testing.T) {
 	}
 	if !errors.Is(wrapped, chunkupload.ErrChunkSave) || !errors.Is(wrapped, os.ErrPermission) {
 		t.Fatalf("Error() lost sentinel or cause unwrapping")
+	}
+}
+
+func TestRecheckPresentEmptyAndMalformedContentRangeAlwaysRejected(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cs, _ := newTestStorage(t)
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+		params  map[string]string
+	}{
+		{
+			name:    "empty Content-Range on single upload",
+			headers: map[string]string{"Content-Range": ""},
+		},
+		{
+			name:    "whitespace Content-Range on single upload",
+			headers: map[string]string{"Content-Range": "   \t "},
+		},
+		{
+			name:    "malformed Content-Range alongside Plupload params",
+			headers: map[string]string{"Content-Range": "bytes ss-ss"},
+			params:  map[string]string{"chunk": "0", "chunks": "1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := &chunkupload.Request{
+				Headers:   tc.headers,
+				Params:    tc.params,
+				SessionID: "sess-cr-present",
+				File:      chunkupload.NewBytesChunk("bad.bin", "application/octet-stream", []byte("abc")),
+			}
+			recv, err := chunkupload.NewFileReceiver(req, cs)
+			if err != nil {
+				t.Fatalf("NewFileReceiver: %v", err)
+			}
+			if _, err := recv.Receive(ctx); !errors.Is(err, chunkupload.ErrInvalidContentRange) {
+				t.Fatalf("Receive err = %v, want ErrInvalidContentRange", err)
+			}
+		})
+	}
+}
+
+func TestRecheckPartialClearReconcilesManifestAndRetryRestoresPart(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-5 * time.Hour)
+
+	baseDir := t.TempDir()
+	store, err := chunkupload.NewLocalStore(baseDir, "chunks")
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	cs, err := chunkupload.NewChunkStorage(store, chunkupload.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewChunkStorage: %v", err)
+	}
+	cs.WithClock(func() time.Time { return now })
+
+	send := func(num int, body string) (*chunkupload.SaveResult, error) {
+		req := &chunkupload.Request{
+			Params: map[string]string{
+				"flowIdentifier":  "partial-clear-id",
+				"flowChunkNumber": fmt.Sprintf("%d", num),
+				"flowTotalChunks": "3",
+			},
+			SessionID: "sess-partial",
+			File:      chunkupload.NewBytesChunk("movie.bin", "application/octet-stream", []byte(body)),
+		}
+		recv, err := chunkupload.NewFileReceiver(req, cs)
+		if err != nil {
+			return nil, err
+		}
+		return recv.Receive(ctx)
+	}
+
+	// Upload parts 1 and 2; plant an unmanifested stray 3.part on disk too!
+	res1, err := send(1, "AAA")
+	if err != nil {
+		t.Fatalf("chunk 1: %v", err)
+	}
+	if _, err := send(2, "BBB"); err != nil {
+		t.Fatalf("chunk 2: %v", err)
+	}
+	uploadKey := res1.Handler().UploadKey()
+	part1Rel, _ := cs.Layout().PartPathForKey(uploadKey, 1)
+	part3Rel, _ := cs.Layout().PartPathForKey(uploadKey, 3)
+
+	// Plant stray unmanifested 3.part that must NOT be imported into merge.
+	if _, err := store.WriteAtomic(ctx, part3Rel, strings.NewReader("EVIL"), 1024); err != nil {
+		t.Fatalf("plant stray part 3: %v", err)
+	}
+
+	// Age ONLY part 1 past cutoff and run Clear.
+	part1Full := filepath.Join(baseDir, "chunks", filepath.FromSlash(part1Rel))
+	if err := os.Chtimes(part1Full, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes part 1: %v", err)
+	}
+	clearRes, err := cs.Clear(ctx)
+	if err != nil || clearRes.Deleted != 1 {
+		t.Fatalf("Clear = (%+v, %v), want Deleted=1", clearRes, err)
+	}
+
+	// HasChunk(1) is now false; resending part 1 restores it cleanly on disk!
+	probeReq1 := &chunkupload.Request{
+		Params: map[string]string{
+			"flowIdentifier":  "partial-clear-id",
+			"flowChunkNumber": "1",
+			"flowTotalChunks": "3",
+		},
+		SessionID: "sess-partial",
+	}
+	has1, err := chunkupload.HasChunk(ctx, probeReq1, "movie.bin", cs, nil)
+	if err != nil || has1 {
+		t.Fatalf("HasChunk(1) after Clear = (%v, %v), want (false, nil)", has1, err)
+	}
+	if _, err := send(1, "AAA"); err != nil {
+		t.Fatalf("restore chunk 1: %v", err)
+	}
+	has1, err = chunkupload.HasChunk(ctx, probeReq1, "movie.bin", cs, nil)
+	if err != nil || !has1 {
+		t.Fatalf("HasChunk(1) after restore = (%v, %v), want (true, nil)", has1, err)
+	}
+
+	// Sending authentic chunk 3 overwrites any stray unmanifested part and merges cleanly!
+	finalSave, err := send(3, "CCC")
+	if err != nil || !finalSave.IsFinished() {
+		t.Fatalf("final chunk 3: save=%v err=%v", finalSave, err)
+	}
+	got, err := finalSave.File().ReadAll(ctx, 1024)
+	if err != nil || string(got) != "AAABBBCCC" {
+		t.Fatalf("merged = %q err=%v, want AAABBBCCC", string(got), err)
+	}
+}
+
+type cancelOnSecondLockStore struct {
+	chunkupload.Store
+	calls atomic.Int32
+}
+
+func (s *cancelOnSecondLockStore) Lock(ctx context.Context, key string) (func(), error) {
+	if s.calls.Add(1) == 2 {
+		return nil, context.Canceled
+	}
+	return s.Store.Lock(ctx, key)
+}
+
+func TestRecheckPollingLockCancellationRollsBackFinalPart(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	local, err := chunkupload.NewLocalStore(t.TempDir(), "chunks")
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	cfg := chunkupload.DefaultConfig()
+	cfg.ParallelPollTimeout = 200 * time.Millisecond
+	cfg.ParallelPollInterval = 10 * time.Millisecond
+
+	wrapped := &cancelOnSecondLockStore{Store: local}
+	cs, err := chunkupload.NewChunkStorage(wrapped, cfg)
+	if err != nil {
+		t.Fatalf("NewChunkStorage: %v", err)
+	}
+
+	req := &chunkupload.Request{
+		Params: map[string]string{
+			"flowIdentifier":  "poll-cancel-lock",
+			"flowChunkNumber": "2",
+			"flowTotalChunks": "2",
+		},
+		SessionID: "sess-poll-cancel",
+		File:      chunkupload.NewBytesChunk("clip.bin", "application/octet-stream", []byte("LAST")),
+	}
+	recv, err := chunkupload.NewFileReceiver(req, cs)
+	if err != nil {
+		t.Fatalf("NewFileReceiver: %v", err)
+	}
+	if _, err := recv.Receive(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Receive err = %v, want context.Canceled", err)
+	}
+
+	// Final chunk MUST have been rolled back so HasChunk(2) returns false!
+	plainCS, _ := chunkupload.NewChunkStorage(local, cfg)
+	has2, err := chunkupload.HasChunk(ctx, req, "clip.bin", plainCS, nil)
+	if err != nil || has2 {
+		t.Fatalf("HasChunk(2) after polling lock cancel = (%v, %v), want (false, nil)", has2, err)
+	}
+}
+
+func TestRecheckSequentialFirstChunkIdempotenceAndRepeatUpload(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("simple-uploader preserves progress on chunk-1 retry and rejects conflict", func(t *testing.T) {
+		t.Parallel()
+		cs, _ := newTestStorage(t)
+		send := func(num int, body string) (*chunkupload.SaveResult, error) {
+			req := &chunkupload.Request{
+				Params: map[string]string{
+					"chunkNumber": fmt.Sprintf("%d", num),
+					"totalChunks": "3",
+				},
+				SessionID: "sess-simple-retry",
+				File:      chunkupload.NewBytesChunk("doc.txt", "text/plain", []byte(body)),
+			}
+			recv, _ := chunkupload.NewFileReceiver(req, cs)
+			return recv.Receive(ctx)
+		}
+
+		if _, err := send(1, "ONE-"); err != nil {
+			t.Fatalf("chunk 1: %v", err)
+		}
+		if _, err := send(2, "TWO-"); err != nil {
+			t.Fatalf("chunk 2: %v", err)
+		}
+		// Identical retry of chunk 1 AFTER chunk 2 committed MUST NOT erase chunk 2!
+		if save, err := send(1, "ONE-"); err != nil || save.IsFinished() {
+			t.Fatalf("identical chunk 1 retry after chunk 2: save=%v err=%v", save, err)
+		}
+		// Conflicting chunk 1 on simple-uploader MUST be rejected!
+		if _, err := send(1, "DIFF"); !errors.Is(err, chunkupload.ErrInvalidChunkParams) {
+			t.Fatalf("conflicting simple-uploader chunk 1 err = %v, want ErrInvalidChunkParams", err)
+		}
+		// Chunk 3 completes cleanly with all 3 parts intact!
+		finalSave, err := send(3, "THREE")
+		if err != nil || !finalSave.IsFinished() {
+			t.Fatalf("chunk 3: save=%v err=%v", finalSave, err)
+		}
+		got, err := finalSave.File().ReadAll(ctx, 1024)
+		if err != nil || string(got) != "ONE-TWO-THREE" {
+			t.Fatalf("merged = %q err=%v, want ONE-TWO-THREE", string(got), err)
+		}
+	})
+
+	t.Run("Content-Range allows legitimate repeat upload of different bytes after completion", func(t *testing.T) {
+		t.Parallel()
+		cs, _ := newTestStorage(t)
+		sendCR := func(cr, body string) (*chunkupload.SaveResult, error) {
+			req := &chunkupload.Request{
+				Headers:   map[string]string{"Content-Range": cr},
+				SessionID: "sess-cr-repeat",
+				File:      chunkupload.NewBytesChunk("report.txt", "text/plain", []byte(body)),
+			}
+			recv, _ := chunkupload.NewFileReceiver(req, cs)
+			return recv.Receive(ctx)
+		}
+
+		if _, err := sendCR("bytes 0-4/10", "AAAAA"); err != nil {
+			t.Fatalf("upload 1 chunk 0: %v", err)
+		}
+		save1, err := sendCR("bytes 5-9/10", "BBBBB")
+		if err != nil || !save1.IsFinished() {
+			t.Fatalf("upload 1 final: save=%v err=%v", save1, err)
+		}
+
+		// Identical replay still returns ErrAlreadyMerged.
+		if _, err := sendCR("bytes 0-4/10", "AAAAA"); !errors.Is(err, chunkupload.ErrAlreadyMerged) {
+			t.Fatalf("identical replay err = %v, want ErrAlreadyMerged", err)
+		}
+
+		// Legitimate second upload of DIFFERENT bytes with same session, filename, and total succeeds!
+		if _, err := sendCR("bytes 0-4/10", "CCCCC"); err != nil {
+			t.Fatalf("upload 2 chunk 0: %v", err)
+		}
+		save2, err := sendCR("bytes 5-9/10", "DDDDD")
+		if err != nil || !save2.IsFinished() {
+			t.Fatalf("upload 2 final: save=%v err=%v", save2, err)
+		}
+		data1, err := save1.File().ReadAll(ctx, 1024)
+		if err != nil || string(data1) != "AAAAABBBBB" {
+			t.Fatalf("first SavedFile corrupted: %q err=%v", string(data1), err)
+		}
+		data2, err := save2.File().ReadAll(ctx, 1024)
+		if err != nil || string(data2) != "CCCCCDDDDD" {
+			t.Fatalf("second SavedFile = %q err=%v, want CCCCCDDDDD", string(data2), err)
+		}
+	})
+}
+
+type slowZeroReadThenOverflowReader struct {
+	data       []byte
+	pos        int
+	zeroReads  int
+	infinite   bool
+	extraSent  bool
+	extraBytes []byte
+}
+
+func (r *slowZeroReadThenOverflowReader) Read(p []byte) (int, error) {
+	if r.pos < len(r.data) {
+		n := copy(p, r.data[r.pos:])
+		r.pos += n
+		return n, nil
+	}
+	if r.infinite {
+		return 0, nil
+	}
+	if r.zeroReads > 0 {
+		r.zeroReads--
+		return 0, nil
+	}
+	if !r.extraSent && len(r.extraBytes) > 0 {
+		r.extraSent = true
+		n := copy(p, r.extraBytes)
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func TestRecheckCopyBoundedHandlesZeroReadsAtLimit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := chunkupload.DefaultConfig()
+	cfg.Limits.MaxChunkSize = 10
+	cfg.Limits.MaxTotalSize = 10
+	store, _ := chunkupload.NewLocalStore(t.TempDir(), "chunks")
+	cs, _ := chunkupload.NewChunkStorage(store, cfg)
+
+	// Yields 10 bytes, then two (0, nil) reads, then 1 extra byte -> MUST reject as exceeded!
+	reqOverflow := &chunkupload.Request{
+		File: &chunkupload.UploadedChunk{
+			OriginalName: "slow.bin",
+			ContentType:  "application/octet-stream",
+			Size:         -1,
+			Open: func() (io.ReadCloser, error) {
+				return io.NopCloser(&slowZeroReadThenOverflowReader{
+					data:       []byte("0123456789"),
+					zeroReads:  2,
+					extraBytes: []byte("!"),
+				}), nil
+			},
+		},
+	}
+	recvOverflow, _ := chunkupload.NewFileReceiver(reqOverflow, cs)
+	if _, err := recvOverflow.Receive(ctx); !errors.Is(err, chunkupload.ErrChunkSizeExceeded) {
+		t.Fatalf("slow reader overflow err = %v, want ErrChunkSizeExceeded", err)
+	}
+
+	// Yields 10 bytes, then infinite (0, nil) -> MUST fail with io.ErrNoProgress, never silently succeed!
+	reqStuck := &chunkupload.Request{
+		File: &chunkupload.UploadedChunk{
+			OriginalName: "stuck.bin",
+			ContentType:  "application/octet-stream",
+			Size:         -1,
+			Open: func() (io.ReadCloser, error) {
+				return io.NopCloser(&slowZeroReadThenOverflowReader{
+					data:     []byte("0123456789"),
+					infinite: true,
+				}), nil
+			},
+		},
+	}
+	recvStuck, _ := chunkupload.NewFileReceiver(reqStuck, cs)
+	if _, err := recvStuck.Receive(ctx); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("stuck reader err = %v, want io.ErrNoProgress", err)
+	}
+}
+
+type memStore struct {
+	mu    sync.Mutex
+	files map[string][]byte
+}
+
+func newMemStore() *memStore {
+	return &memStore{files: make(map[string][]byte)}
+}
+
+func (m *memStore) WriteAtomic(_ context.Context, relPath string, r io.Reader, maxBytes int64) (int64, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return 0, err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return 0, chunkupload.ErrChunkSizeExceeded
+	}
+	m.mu.Lock()
+	m.files[relPath] = data
+	m.mu.Unlock()
+	return int64(len(data)), nil
+}
+
+func (m *memStore) Open(_ context.Context, relPath string) (io.ReadCloser, error) {
+	m.mu.Lock()
+	data, ok := m.files[relPath]
+	m.mu.Unlock()
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
+func (m *memStore) Stat(_ context.Context, relPath string) (chunkupload.FileMeta, error) {
+	m.mu.Lock()
+	data, ok := m.files[relPath]
+	m.mu.Unlock()
+	if !ok {
+		return chunkupload.FileMeta{}, os.ErrNotExist
+	}
+	return chunkupload.FileMeta{Path: relPath, Size: int64(len(data)), ModTime: time.Now()}, nil
+}
+
+func (m *memStore) Delete(_ context.Context, relPath string) error {
+	m.mu.Lock()
+	delete(m.files, relPath)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memStore) DeleteDir(_ context.Context, _ string) error    { return nil }
+func (m *memStore) DeleteDirAll(_ context.Context, _ string) error { return nil }
+func (m *memStore) DirIsEmpty(_ context.Context, _ string) (bool, error) {
+	return false, nil
+}
+func (m *memStore) ListFiles(_ context.Context, relDir string, _ bool) ([]chunkupload.FileMeta, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix := relDir
+	if prefix != "" {
+		prefix += "/"
+	}
+	var out []chunkupload.FileMeta
+	for k, v := range m.files {
+		if prefix == "" || strings.HasPrefix(k, prefix) {
+			out = append(out, chunkupload.FileMeta{Path: k, Size: int64(len(v)), ModTime: time.Now()})
+		}
+	}
+	return out, nil
+}
+func (m *memStore) Lock(_ context.Context, _ string) (func(), error) {
+	return func() {}, nil
+}
+
+func TestRecheckManifestCapSupports4000Chunks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := chunkupload.DefaultConfig()
+	cfg.Limits.MaxChunks = 4000
+	ms := newMemStore()
+	cs, err := chunkupload.NewChunkStorage(ms, cfg)
+	if err != nil {
+		t.Fatalf("NewChunkStorage: %v", err)
+	}
+
+	const total = 4000
+	makeReq := func(idx int) *chunkupload.Request {
+		return &chunkupload.Request{
+			Params: map[string]string{
+				"dzuuid":            "four-thousand-parts",
+				"dzchunkindex":      fmt.Sprintf("%d", idx),
+				"dztotalchunkcount": fmt.Sprintf("%d", total),
+			},
+			SessionID: "sess-4000",
+			File:      chunkupload.NewBytesChunk("many.bin", "application/octet-stream", []byte("x")),
+		}
+	}
+
+	// Commit chunk 0 via Receive to establish the real manifest & upload key.
+	recv0, err := chunkupload.NewFileReceiver(makeReq(0), cs)
+	if err != nil {
+		t.Fatalf("chunk 0 NewFileReceiver: %v", err)
+	}
+	save0, err := recv0.Receive(ctx)
+	if err != nil || save0.IsFinished() {
+		t.Fatalf("chunk 0 Receive: save=%v err=%v", save0, err)
+	}
+	uploadKey := save0.Handler().UploadKey()
+	metaRel, _ := cs.Layout().MetaPathForKey(uploadKey)
+
+	// Populate chunks 2..3999 directly in the manifest (> 256 KiB JSON with SHA-256 digests)
+	// and memStore, then send the final chunk (index 3999 -> part 4000) through Receive().
+	rawMeta := ms.files[metaRel]
+	var manifest map[string]any
+	if err := json.Unmarshal(rawMeta, &manifest); err != nil {
+		t.Fatalf("unmarshal initial manifest: %v", err)
+	}
+	parts := map[string]int64{"1": 1}
+	digests := map[string]string{"1": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"}
+	for i := 2; i < total; i++ {
+		pRel, _ := cs.Layout().PartPathForKey(uploadKey, i)
+		ms.files[pRel] = []byte("x")
+		keyStr := fmt.Sprintf("%d", i)
+		parts[keyStr] = 1
+		digests[keyStr] = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+	}
+	manifest["parts"] = parts
+	manifest["part_digests"] = digests
+	manifest["received_bytes"] = int64(total - 1)
+	largeMeta, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("marshal 3999-part manifest: %v", err)
+	}
+	if len(largeMeta) <= 256<<10 {
+		t.Fatalf("expected 3999-part manifest to exceed 256 KiB, got %d bytes", len(largeMeta))
+	}
+	ms.files[metaRel] = largeMeta
+
+	recvLast, err := chunkupload.NewFileReceiver(makeReq(total-1), cs)
+	if err != nil {
+		t.Fatalf("final NewFileReceiver: %v", err)
+	}
+	finalSave, err := recvLast.Receive(ctx)
+	if err != nil {
+		t.Fatalf("final Receive with 4000-chunk manifest: %v", err)
+	}
+	if !finalSave.IsFinished() || finalSave.File().Size() != total {
+		t.Fatalf("4000-chunk upload did not finish with size %d: finished=%v size=%d", total, finalSave.IsFinished(), finalSave.File().Size())
+	}
+}
+
+func TestRecheckFuzzSeedsExerciseAllSevenHandlers(t *testing.T) {
+	t.Parallel()
+	factory := chunkupload.DefaultHandlerFactory()
+
+	cases := []struct {
+		headers map[string]string
+		params  map[string]string
+		want    chunkupload.HandlerKind
+	}{
+		{headers: map[string]string{"Content-Range": "bytes 0-10/20"}, want: chunkupload.HandlerContentRange},
+		{params: map[string]string{"chunk": "0", "chunks": "2"}, want: chunkupload.HandlerChunksInRequest},
+		{params: map[string]string{"chunkNumber": "1", "totalChunks": "3"}, want: chunkupload.HandlerChunksInRequestSimple},
+		{params: map[string]string{"_chunkNumber": "0", "_totalSize": "20", "_chunkSize": "10", "_currentChunkSize": "10"}, want: chunkupload.HandlerNgFileUpload},
+		{params: map[string]string{"dzuuid": "dz-1", "dzchunkindex": "0", "dztotalchunkcount": "2"}, want: chunkupload.HandlerDropZone},
+		{params: map[string]string{"resumableIdentifier": "r-1", "resumableChunkNumber": "1", "resumableTotalChunks": "3"}, want: chunkupload.HandlerResumableJS},
+		{params: map[string]string{"flowIdentifier": "f-1", "flowChunkNumber": "1", "flowTotalChunks": "3"}, want: chunkupload.HandlerFlowJS},
+		{want: chunkupload.HandlerSingle},
+	}
+
+	for _, tc := range cases {
+		got, err := factory.DetectKind(&chunkupload.Request{Headers: tc.headers, Params: tc.params})
+		if err != nil || got != tc.want {
+			t.Errorf("DetectKind(%+v, %+v) = (%q, %v), want %q", tc.headers, tc.params, got, err, tc.want)
+		}
 	}
 }

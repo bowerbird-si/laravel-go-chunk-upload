@@ -475,15 +475,22 @@ func copyBounded(dst io.Writer, src io.Reader, limit int64) (int64, bool, error)
 		return n, false, nil
 	}
 	// Check whether src has at least one more byte past limit without integer overflow.
+	// Require EOF to confirm an exact fit; loop past transient (0, nil) reads.
+	const maxEmptyReads = 100
 	var probe [1]byte
-	extra, readErr := src.Read(probe[:])
-	if extra > 0 {
-		return n, true, nil
+	for range maxEmptyReads {
+		extra, readErr := src.Read(probe[:])
+		if extra > 0 {
+			return n, true, nil
+		}
+		if errors.Is(readErr, io.EOF) {
+			return n, false, nil
+		}
+		if readErr != nil {
+			return n, false, readErr
+		}
 	}
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return n, false, readErr
-	}
-	return n, false, nil
+	return n, false, io.ErrNoProgress
 }
 
 func clientIPFromHTTP(r *http.Request) string {
