@@ -26,7 +26,7 @@ var (
 	ErrContentRangeTooLarge = errors.New("chunkupload: content-range value is too large")
 
 	// ErrInvalidContentRange reports a malformed, inverted, out-of-range, gapped,
-	// overlapping, or payload-length-mismatched Content-Range header.
+	// overlapping, duplicate, or payload-length-mismatched Content-Range header.
 	ErrInvalidContentRange = errors.New("chunkupload: invalid content-range")
 
 	// ErrChunkSizeExceeded reports a chunk whose declared or actual size exceeds Limits.MaxChunkSize.
@@ -74,7 +74,7 @@ type Error struct {
 	Err error
 }
 
-// Error formats the error for diagnostics without leaking sensitive payloads.
+// Error formats the error for diagnostics without leaking raw backend paths or payloads.
 func (e *Error) Error() string {
 	if e == nil {
 		return "<nil>"
@@ -88,10 +88,7 @@ func (e *Error) Error() string {
 	if e.Kind != nil {
 		return e.Kind.Error()
 	}
-	if e.Err != nil {
-		return e.Err.Error()
-	}
-	return "chunkupload: unknown error"
+	return "chunkupload: operation failed"
 }
 
 // Unwrap returns the sentinel Kind and underlying Err so errors.Is and

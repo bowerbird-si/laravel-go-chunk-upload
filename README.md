@@ -92,7 +92,7 @@ See the [guide](docs/index.md).
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-28 tests · 79 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
+48 tests · 79 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

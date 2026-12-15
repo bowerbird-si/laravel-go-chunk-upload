@@ -569,6 +569,9 @@ func TestSaveFlowsMatchPHPFixtures(t *testing.T) {
 			cs, _ := newTestStorage(t)
 
 			if in.missingFile {
+				if tc.ReceiveReturnedFalse == nil || !*tc.ReceiveReturnedFalse {
+					t.Fatalf("expected fixture receive_returned_false=true, got %v", tc.ReceiveReturnedFalse)
+				}
 				recv, err := chunkupload.NewFileReceiver(&chunkupload.Request{}, cs)
 				if err != nil {
 					t.Fatalf("NewFileReceiver: %v", err)

@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +37,7 @@ type FileMeta struct {
 type Store interface {
 	// WriteAtomic writes r to relPath atomically (via temp file + rename where
 	// supported), enforcing maxBytes. If r yields more than maxBytes, the write
-	// is discarded and ErrChunkSizeExceeded or ErrTotalSizeExceeded is returned.
+	// is discarded and ErrChunkSizeExceeded is returned.
 	WriteAtomic(ctx context.Context, relPath string, r io.Reader, maxBytes int64) (int64, error)
 
 	// Open opens relPath for reading. Returns an error matching fs.ErrNotExist
@@ -50,8 +51,8 @@ type Store interface {
 	// Delete removes relPath. Deleting a missing file succeeds without error.
 	Delete(ctx context.Context, relPath string) error
 
-	// DeleteDir removes an empty directory at relDir. Never removes the root
-	// directory itself.
+	// DeleteDir atomically removes an empty directory at relDir (like rmdir).
+	// It must never remove a non-empty directory or the chunks root itself.
 	DeleteDir(ctx context.Context, relDir string) error
 
 	// DeleteDirAll removes relDir and all its contents. Never removes the root
@@ -109,24 +110,26 @@ func CleanRelativePath(p string, allowRoot bool) (string, error) {
 	return cleaned, nil
 }
 
-// LocalStore stores chunks inside a dedicated local filesystem directory using
-// Go's [os.Root] so symlinks and traversal paths can never escape the chunks
-// root.
+// LocalStore stores chunks inside a dedicated local filesystem directory anchored
+// under baseDir using Go's [os.Root]. Every path component of chunksDir beneath
+// baseDir is verified with Lstat so planted symlinks cannot redirect chunk
+// operations outside baseDir.
+//
+// On Unix platforms, Lock combines a fixed 256-stripe in-process mutex table
+// with persistent flock stripe files (.locks/00.lock..ff.lock) that are never
+// unlinked, serializing concurrent goroutines and separate OS processes sharing
+// the same chunks root. On non-Unix platforms, Lock serializes goroutines within
+// one process only (single-process deployment).
 type LocalStore struct {
-	rootDir string
+	baseDir   string
+	chunksDir string
+	rootDir   string
 
-	mu    sync.Mutex
-	locks map[string]*keyLock
-}
-
-type keyLock struct {
-	mu   sync.Mutex
-	refs int
+	stripes [256]chan struct{}
 }
 
 // NewLocalStore creates a [LocalStore] rooted at baseDir/<chunksDir>.
-// baseDir is the disk root (for example a temporary or storage/app directory),
-// and chunksDir is validated via [SanitizeChunksDir].
+// baseDir is the trusted disk root, and chunksDir is validated via [SanitizeChunksDir].
 func NewLocalStore(baseDir, chunksDir string) (*LocalStore, error) {
 	if strings.TrimSpace(baseDir) == "" {
 		return nil, newError(ErrInvalidConfig, "local-store", "base directory must not be empty", http.StatusInternalServerError, nil)
@@ -140,15 +143,19 @@ func NewLocalStore(baseDir, chunksDir string) (*LocalStore, error) {
 		return nil, newError(ErrInvalidConfig, "local-store", "failed to resolve base directory", http.StatusInternalServerError, err)
 	}
 	rootDir := filepath.Join(absBase, filepath.FromSlash(cleanChunks))
-	// Verify the joined root stays strictly inside absBase.
 	rel, err := filepath.Rel(absBase, rootDir)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return nil, newError(ErrInvalidPath, "local-store", "chunks directory escapes base directory", http.StatusInternalServerError, err)
 	}
-	return &LocalStore{
-		rootDir: rootDir,
-		locks:   make(map[string]*keyLock),
-	}, nil
+	ls := &LocalStore{
+		baseDir:   absBase,
+		chunksDir: cleanChunks,
+		rootDir:   rootDir,
+	}
+	for i := range ls.stripes {
+		ls.stripes[i] = make(chan struct{}, 1)
+	}
+	return ls, nil
 }
 
 // RootDir returns the absolute local filesystem path of the chunks root directory.
@@ -156,17 +163,48 @@ func (s *LocalStore) RootDir() string {
 	return s.rootDir
 }
 
+// openRoot opens baseDir with os.Root, verifies with Lstat that no path component
+// of chunksDir is a symlink (creating missing segments inside baseRoot when
+// create is true), and returns an os.Root anchored at chunksDir.
 func (s *LocalStore) openRoot(create bool) (*os.Root, error) {
 	if create {
-		if err := os.MkdirAll(s.rootDir, 0o700); err != nil {
-			return nil, newError(ErrChunkSave, "local-store", "failed to create chunks directory", http.StatusInternalServerError, err)
+		if err := os.MkdirAll(s.baseDir, 0o700); err != nil {
+			return nil, newError(ErrChunkSave, "local-store", "failed to create base directory", http.StatusInternalServerError, err)
 		}
 	}
-	root, err := os.OpenRoot(s.rootDir)
+	baseRoot, err := os.OpenRoot(s.baseDir)
 	if err != nil {
 		return nil, err
 	}
-	return root, nil
+	defer baseRoot.Close()
+
+	segs := strings.Split(s.chunksDir, "/")
+	cur := ""
+	for _, seg := range segs {
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		info, lstatErr := baseRoot.Lstat(cur)
+		if errors.Is(lstatErr, fs.ErrNotExist) {
+			if !create {
+				return nil, fs.ErrNotExist
+			}
+			if mkErr := baseRoot.Mkdir(cur, 0o700); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+				return nil, newError(ErrChunkSave, "local-store", "failed to create chunks directory", http.StatusInternalServerError, mkErr)
+			}
+			info, lstatErr = baseRoot.Lstat(cur)
+		}
+		if lstatErr != nil {
+			return nil, lstatErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, newError(ErrInvalidPath, "local-store", "chunks directory component is a symlink or non-directory", http.StatusInternalServerError, nil)
+		}
+	}
+
+	return baseRoot.OpenRoot(s.chunksDir)
 }
 
 // WriteAtomic implements [Store].
@@ -181,6 +219,10 @@ func (s *LocalStore) WriteAtomic(ctx context.Context, relPath string, r io.Reade
 
 	root, err := s.openRoot(true)
 	if err != nil {
+		var ce *Error
+		if errors.As(err, &ce) {
+			return 0, err
+		}
 		return 0, newError(ErrChunkSave, "write", "failed to open chunks root", http.StatusInternalServerError, err)
 	}
 	defer root.Close()
@@ -201,17 +243,15 @@ func (s *LocalStore) WriteAtomic(ctx context.Context, relPath string, r io.Reade
 		return 0, newError(ErrChunkSave, "write", "failed to create temporary chunk file", http.StatusInternalServerError, err)
 	}
 
-	var written int64
-	var copyErr error
+	limit := int64(-1)
 	if maxBytes > 0 {
-		written, copyErr = io.Copy(f, io.LimitReader(r, maxBytes+1))
-	} else {
-		written, copyErr = io.Copy(f, r)
+		limit = maxBytes
 	}
+	written, exceeded, copyErr := copyBounded(f, r, limit)
 	if copyErr == nil {
 		copyErr = ctx.Err()
 	}
-	if copyErr == nil && maxBytes > 0 && written > maxBytes {
+	if copyErr == nil && exceeded {
 		_ = f.Close()
 		_ = root.Remove(tmpName)
 		return 0, newError(ErrChunkSizeExceeded, "write", fmt.Sprintf("stream exceeded maximum limit of %d bytes", maxBytes), http.StatusRequestEntityTooLarge, nil)
@@ -336,7 +376,9 @@ func (s *LocalStore) Delete(ctx context.Context, relPath string) error {
 	return err
 }
 
-// DeleteDir implements [Store].
+// DeleteDir implements [Store] using atomic rmdir via os.Root.Remove.
+// If another writer concurrently adds a file to relDir, the OS rejects rmdir
+// atomically and DeleteDir leaves the non-empty directory intact.
 func (s *LocalStore) DeleteDir(ctx context.Context, relDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -367,6 +409,12 @@ func (s *LocalStore) DeleteDir(ctx context.Context, relDir string) error {
 	err = root.Remove(clean)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
+	}
+	// If another goroutine or process populated the directory concurrently, rmdir fails safely.
+	if err != nil {
+		if empty, checkErr := s.DirIsEmpty(ctx, clean); checkErr == nil && !empty {
+			return nil
+		}
 	}
 	return err
 }
@@ -455,7 +503,7 @@ func walkRootFiles(ctx context.Context, root *os.Root, relDir string, recursive 
 			return err
 		}
 		name := entry.Name()
-		// Never descend into internal lock directory.
+		// Never descend into internal lock stripe directory.
 		if relDir == "" && name == ".locks" {
 			continue
 		}
@@ -463,7 +511,6 @@ func walkRootFiles(ctx context.Context, root *os.Root, relDir string, recursive 
 		if relDir != "" {
 			child = relDir + "/" + name
 		}
-		// Always Lstat via root to avoid following symlinks.
 		info, lstatErr := root.Lstat(child)
 		if errors.Is(lstatErr, fs.ErrNotExist) {
 			continue
@@ -537,8 +584,9 @@ func (s *LocalStore) DirIsEmpty(ctx context.Context, relDir string) (bool, error
 	return len(entries) == 0, nil
 }
 
-// Lock implements [Store] using an in-process per-key mutex combined with an
-// OS advisory lock file inside `<chunksRoot>/.locks/<key>.lock`.
+// Lock implements [Store] using a fixed 256-stripe in-process mutex paired with
+// a persistent OS advisory lock stripe file (`<chunksRoot>/.locks/<hex[0:2]>.lock`).
+// Stripe files are never unlinked, preventing split-inode lock races across processes.
 func (s *LocalStore) Lock(ctx context.Context, uploadKey string) (func(), error) {
 	if err := ValidateStorageKey(uploadKey); err != nil {
 		return nil, err
@@ -547,56 +595,47 @@ func (s *LocalStore) Lock(ctx context.Context, uploadKey string) (func(), error)
 		return nil, err
 	}
 
-	s.mu.Lock()
-	kl := s.locks[uploadKey]
-	if kl == nil {
-		kl = &keyLock{}
-		s.locks[uploadKey] = kl
+	stripeHex := uploadKey[0:2]
+	stripeVal, err := strconv.ParseUint(stripeHex, 16, 8)
+	if err != nil {
+		return nil, newError(ErrInvalidPath, "lock", "invalid lock stripe", http.StatusBadRequest, err)
 	}
-	kl.refs++
-	s.mu.Unlock()
-
-	releaseInProcess := func() {
-		s.mu.Lock()
-		kl.refs--
-		if kl.refs == 0 {
-			delete(s.locks, uploadKey)
-		}
-		s.mu.Unlock()
+	sem := s.stripes[stripeVal]
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-
-	kl.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		kl.mu.Unlock()
-		releaseInProcess()
-		return nil, err
-	}
+	releaseSem := func() { <-sem }
 
 	root, err := s.openRoot(true)
 	if err != nil {
-		kl.mu.Unlock()
-		releaseInProcess()
-		return nil, err
+		releaseSem()
+		var ce *Error
+		if errors.As(err, &ce) {
+			return nil, err
+		}
+		return nil, newError(ErrChunkSave, "lock", "failed to open chunks root for lock", http.StatusInternalServerError, err)
 	}
 	if err := root.MkdirAll(".locks", 0o700); err != nil {
 		_ = root.Close()
-		kl.mu.Unlock()
-		releaseInProcess()
+		releaseSem()
 		return nil, newError(ErrChunkSave, "lock", "failed to create lock directory", http.StatusInternalServerError, err)
 	}
-	lockPath := ".locks/" + uploadKey + ".lock"
+	lockPath := ".locks/" + stripeHex + ".lock"
 	lf, err := root.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		_ = root.Close()
-		kl.mu.Unlock()
-		releaseInProcess()
-		return nil, newError(ErrChunkSave, "lock", "failed to open upload lock file", http.StatusInternalServerError, err)
+		releaseSem()
+		return nil, newError(ErrChunkSave, "lock", "failed to open upload lock stripe", http.StatusInternalServerError, err)
 	}
-	if err := flockFile(lf); err != nil {
+	if err := flockFile(ctx, lf); err != nil {
 		_ = lf.Close()
 		_ = root.Close()
-		kl.mu.Unlock()
-		releaseInProcess()
+		releaseSem()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, newError(ErrChunkSave, "lock", "failed to acquire upload lock", http.StatusInternalServerError, err)
 	}
 
@@ -606,8 +645,7 @@ func (s *LocalStore) Lock(ctx context.Context, uploadKey string) (func(), error)
 			_ = funlockFile(lf)
 			_ = lf.Close()
 			_ = root.Close()
-			kl.mu.Unlock()
-			releaseInProcess()
+			releaseSem()
 		})
 	}, nil
 }
@@ -645,6 +683,33 @@ func (f *ChunkFile) Size() int64 {
 // PHP equivalent: ChunkFile::getModifiedTime().
 func (f *ChunkFile) ModTime() time.Time {
 	return f.modTime
+}
+
+// Move moves this chunk file to destRel (a clean relative path inside the
+// chunks root) atomically by copying within limits and removing the source.
+// PHP equivalent: ChunkFile::move($pathTo).
+func (f *ChunkFile) Move(ctx context.Context, destRel string) error {
+	cleanDest, err := CleanRelativePath(destRel, false)
+	if err != nil {
+		return err
+	}
+	rc, err := f.storage.store.Open(ctx, f.relPath)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.storage.store.WriteAtomic(ctx, cleanDest, rc, f.storage.cfg.Limits.MaxTotalSize)
+	closeErr := rc.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := f.storage.store.Delete(ctx, f.relPath); err != nil {
+		return err
+	}
+	f.relPath = cleanDest
+	return nil
 }
 
 // Delete removes this chunk file from storage.
@@ -836,100 +901,127 @@ func (cs *ChunkStorage) DeleteEmptyDirectories(ctx context.Context, relDir strin
 	return nil
 }
 
-// Clear deletes all stale `.part` files strictly inside the chunks directory
-// and prunes empty ancestor upload directories left behind by deleted files.
-// Non-`.part` files and directories outside the chunks folder are never touched.
+// Clear deletes stale `.part` files strictly inside the chunks directory and
+// prunes empty ancestor upload directories left behind by deleted files.
+//
+// For every recognized 64-hex upload path, Clear acquires the upload lock and
+// re-checks the file's modification time before deleting so a concurrently
+// refreshed chunk is never removed. Internal `.state` manifests inside
+// recognized upload directories are cleaned up only when expired and no active
+// parts remain; non-`.part` user files and directories outside the chunks
+// folder are never touched.
 // PHP equivalent: Pion\Laravel\ChunkUpload\Commands\ClearChunksCommand::handle().
 func (cs *ChunkStorage) Clear(ctx context.Context) (ClearResult, error) {
-	oldFiles, err := cs.OldChunkFiles(ctx)
+	cutoff, err := cs.cfg.ClearCutoff(cs.now())
 	if err != nil {
 		return ClearResult{}, err
 	}
-	res := ClearResult{Found: len(oldFiles)}
-	for _, f := range oldFiles {
+	allFiles, err := cs.store.ListFiles(ctx, "", true)
+	if err != nil {
+		return ClearResult{}, err
+	}
+
+	var candidates []FileMeta
+	var stateCandidates []FileMeta
+	for _, m := range allFiles {
+		if isPartFile(m.Path) && m.ModTime.Before(cutoff) {
+			candidates = append(candidates, m)
+			continue
+		}
+		if path.Base(m.Path) == ".state" && isRecognizedUploadDir(path.Dir(m.Path)) && m.ModTime.Before(cutoff) {
+			stateCandidates = append(stateCandidates, m)
+		}
+	}
+
+	res := ClearResult{Found: len(candidates)}
+	for _, cand := range candidates {
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		if err := f.Delete(ctx); err != nil {
-			res.Failed = append(res.Failed, ClearFailure{Path: f.Path(), Err: err})
+		unlock := func() {}
+		if uploadKey, ok := extractUploadKeyFromRelPath(cand.Path); ok {
+			var lockErr error
+			unlock, lockErr = cs.store.Lock(ctx, uploadKey)
+			if lockErr != nil {
+				res.Failed = append(res.Failed, ClearFailure{Path: cs.layout.FullPath(cand.Path), Err: lockErr})
+				continue
+			}
+		}
+
+		// Re-stat under lock to ensure the file still exists and was not refreshed after listing.
+		freshMeta, statErr := cs.store.Stat(ctx, cand.Path)
+		if errors.Is(statErr, fs.ErrNotExist) {
+			unlock()
+			continue
+		}
+		if statErr != nil {
+			unlock()
+			res.Failed = append(res.Failed, ClearFailure{Path: cs.layout.FullPath(cand.Path), Err: statErr})
+			continue
+		}
+		if !freshMeta.ModTime.Before(cutoff) {
+			unlock()
+			continue
+		}
+
+		if delErr := cs.store.Delete(ctx, cand.Path); delErr != nil {
+			unlock()
+			res.Failed = append(res.Failed, ClearFailure{Path: cs.layout.FullPath(cand.Path), Err: delErr})
 			continue
 		}
 		res.Deleted++
-		res.DeletedPaths = append(res.DeletedPaths, f.Path())
+		res.DeletedPaths = append(res.DeletedPaths, cs.layout.FullPath(cand.Path))
 
-		dir := path.Dir(f.relPath)
+		dir := path.Dir(cand.Path)
 		if dir != "." && dir != "" {
-			// Remove orphaned internal .state sidecar if no .part files remain in the same dir.
-			_ = cs.cleanupOrphanState(ctx, dir)
+			if isRecognizedUploadDir(dir) {
+				_ = cs.cleanupOrphanStateLocked(ctx, dir, cutoff)
+			}
 			_ = cs.DeleteEmptyDirectories(ctx, dir)
 		}
+		unlock()
 	}
-	if ls, ok := cs.store.(*LocalStore); ok {
-		cutoff, cutErr := cs.cfg.ClearCutoff(cs.now())
-		if cutErr == nil {
-			_ = ls.pruneStaleLocks(ctx, cutoff)
+
+	// Expire old completion/state manifests whose merged files were already consumed.
+	for _, st := range stateCandidates {
+		if err := ctx.Err(); err != nil {
+			return res, err
 		}
+		dir := path.Dir(st.Path)
+		uploadKey := strings.ReplaceAll(dir, "/", "")
+		if ValidateStorageKey(uploadKey) != nil {
+			continue
+		}
+		unlock, lockErr := cs.store.Lock(ctx, uploadKey)
+		if lockErr != nil {
+			continue
+		}
+		_ = cs.cleanupOrphanStateLocked(ctx, dir, cutoff)
+		_ = cs.DeleteEmptyDirectories(ctx, dir)
+		unlock()
 	}
+
 	return res, nil
 }
 
-func (s *LocalStore) pruneStaleLocks(ctx context.Context, cutoff time.Time) error {
-	root, err := s.openRoot(false)
-	if err != nil {
+func (cs *ChunkStorage) cleanupOrphanStateLocked(ctx context.Context, relDir string, cutoff time.Time) error {
+	if !isRecognizedUploadDir(relDir) {
 		return nil
 	}
-	defer root.Close()
-
-	dir, err := root.Open(".locks")
-	if err != nil {
-		return nil
-	}
-	entries, err := dir.ReadDir(-1)
-	_ = dir.Close()
-	if err != nil {
-		return nil
-	}
-	for _, entry := range entries {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".lock") {
-			continue
-		}
-		lockRel := ".locks/" + name
-		info, lstatErr := root.Lstat(lockRel)
-		if lstatErr != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if info.ModTime().Before(cutoff) {
-			key := strings.TrimSuffix(name, ".lock")
-			s.mu.Lock()
-			_, active := s.locks[key]
-			s.mu.Unlock()
-			if !active {
-				_ = root.Remove(lockRel)
-			}
-		}
-	}
-	return nil
-}
-
-func (cs *ChunkStorage) cleanupOrphanState(ctx context.Context, relDir string) error {
 	metas, err := cs.store.ListFiles(ctx, relDir, false)
 	if err != nil {
 		return err
 	}
-	hasState := false
-	for _, m := range metas {
-		if path.Base(m.Path) == ".state" {
-			hasState = true
+	var stateMeta *FileMeta
+	for i := range metas {
+		if path.Base(metas[i].Path) == ".state" {
+			stateMeta = &metas[i]
 			continue
 		}
-		// Another file exists (e.g. a non-.part file or fresh .part file).
+		// Another file exists (for example a remaining part or non-chunk file).
 		return nil
 	}
-	if hasState {
+	if stateMeta != nil && stateMeta.ModTime.Before(cutoff) {
 		return cs.store.Delete(ctx, relDir+"/.state")
 	}
 	return nil

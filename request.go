@@ -96,8 +96,9 @@ func ParseContentRange(header string) (ContentRange, error) {
 // matchContentRange matches a header for HandlerFactory detection.
 // If the header does not match the `bytes <digits>-<digits>/<digits>` pattern
 // (for example empty or "bytes ss-ss"), it reports matched=false, err=nil so
-// HandlerFactory can fall through. If it matches the numeric shape but overflows
-// or violates range bounds, it reports matched=true with the validation error.
+// HandlerFactory.DetectKind matches PHP's fallback fixture. FileReceiver.Receive
+// separately rejects any non-empty malformed Content-Range header so it cannot
+// silently finish as a single upload.
 func matchContentRange(header string) (ContentRange, bool, error) {
 	trimmed := strings.TrimSpace(header)
 	if trimmed == "" {
@@ -194,6 +195,11 @@ type Request struct {
 	// SessionID is the active session identifier, or "" when no session is active.
 	SessionID string
 
+	// OwnerID optionally binds uploads to an authenticated application principal
+	// (for example a user ID). When set, it is mixed into DeriveStorageKey so
+	// different authenticated users never collide even on sessionless routes.
+	OwnerID string
+
 	// File is the uploaded chunk file, or nil if no file was sent.
 	File *UploadedChunk
 }
@@ -212,6 +218,22 @@ func (r *Request) Header(name string) string {
 		}
 	}
 	return ""
+}
+
+// HasHeader reports whether the named HTTP header key is present (case-insensitive).
+func (r *Request) HasHeader(name string) bool {
+	if r == nil || len(r.Headers) == 0 {
+		return false
+	}
+	if _, ok := r.Headers[name]; ok {
+		return true
+	}
+	for k := range r.Headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // Has reports whether parameter key is present in r.Params.
@@ -256,6 +278,12 @@ func (r *Request) effectiveUserAgent() string {
 	return "no-browser"
 }
 
+const (
+	httpMultipartOverheadBytes int64 = 1 << 20 // 1 MiB for headers, boundaries, and text fields
+	httpMaxMultipartParts            = 128
+	httpMaxTextFieldBytes      int64 = 64 << 10
+)
+
 // RequestFromHTTP extracts a framework-free [Request] from a standard [*http.Request].
 //
 // Pass fileField as the multipart file field name (for example "file"), or "" to
@@ -263,8 +291,10 @@ func (r *Request) effectiveUserAgent() string {
 // removes any temporary file created while reading the multipart body and must
 // be called when the request finishes.
 //
-// RequestFromHTTP enforces limits.MaxChunkSize while streaming the uploaded file
-// to a temporary file so oversized multipart uploads are rejected before buffering.
+// RequestFromHTTP caps the whole HTTP request body (MaxChunkSize + 1 MiB),
+// counts all multipart parts (text and file) against a 128-part ceiling,
+// rejects duplicate Content-Range headers, and enforces limits.MaxChunkSize
+// without draining oversized streams.
 func RequestFromHTTP(r *http.Request, fileField string, limits Limits) (*Request, func(), error) {
 	noop := func() {}
 	if r == nil {
@@ -272,6 +302,11 @@ func RequestFromHTTP(r *http.Request, fileField string, limits Limits) (*Request
 	}
 	if err := limits.Validate(); err != nil {
 		return nil, noop, err
+	}
+
+	// Reject duplicate Content-Range headers before flattening headers.
+	if len(r.Header.Values("Content-Range")) > 1 {
+		return nil, noop, newError(ErrInvalidContentRange, "http", "multiple Content-Range headers are not allowed", http.StatusRequestedRangeNotSatisfiable, nil)
 	}
 
 	req := &Request{
@@ -285,17 +320,22 @@ func RequestFromHTTP(r *http.Request, fileField string, limits Limits) (*Request
 			req.Headers[strings.ToLower(k)] = vals[0]
 		}
 	}
-	for k, vals := range r.URL.Query() {
-		if len(vals) > 0 {
-			req.Params[k] = vals[len(vals)-1]
+	if r.URL != nil {
+		for k, vals := range r.URL.Query() {
+			if len(vals) > 0 {
+				req.Params[k] = vals[len(vals)-1]
+			}
 		}
+	}
+
+	if r.Body == nil {
+		return req, noop, nil
 	}
 
 	mediaType, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mediaType != "multipart/form-data" {
 		if mediaType == "application/x-www-form-urlencoded" {
-			const maxFormBytes = 1 << 20
-			r.Body = http.MaxBytesReader(nil, r.Body, maxFormBytes)
+			r.Body = http.MaxBytesReader(nil, r.Body, httpMultipartOverheadBytes)
 			if err := r.ParseForm(); err != nil {
 				return nil, noop, newError(ErrInvalidChunkParams, "http", "failed to parse form body", http.StatusBadRequest, err)
 			}
@@ -313,10 +353,11 @@ func RequestFromHTTP(r *http.Request, fileField string, limits Limits) (*Request
 		return nil, noop, newError(ErrInvalidChunkParams, "http", "missing multipart boundary", http.StatusBadRequest, nil)
 	}
 
-	const maxTextFieldBytes = 64 << 10
-	const maxMultipartFields = 128
+	// Enforce a strict whole-request byte budget before constructing the multipart reader.
+	maxBodyBytes := limits.MaxChunkSize + httpMultipartOverheadBytes
+	limitedBody := http.MaxBytesReader(nil, r.Body, maxBodyBytes)
+	mr := multipart.NewReader(limitedBody, boundary)
 
-	mr := multipart.NewReader(r.Body, boundary)
 	var tempPath string
 	cleanup := func() {
 		if tempPath != "" {
@@ -324,7 +365,8 @@ func RequestFromHTTP(r *http.Request, fileField string, limits Limits) (*Request
 		}
 	}
 
-	fieldCount := 0
+	partCount := 0
+	var totalTextBytes int64
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -332,60 +374,76 @@ func RequestFromHTTP(r *http.Request, fileField string, limits Limits) (*Request
 		}
 		if err != nil {
 			cleanup()
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				return nil, noop, newError(ErrChunkSizeExceeded, "http", "request body exceeds maximum allowed size", http.StatusRequestEntityTooLarge, err)
+			}
 			return nil, noop, newError(ErrUploadFailed, "http", "failed to read multipart upload", http.StatusBadRequest, err)
+		}
+
+		partCount++
+		if partCount > httpMaxMultipartParts {
+			cleanup()
+			return nil, noop, newError(ErrInvalidChunkParams, "http", "too many multipart parts", http.StatusBadRequest, nil)
 		}
 
 		name := part.FormName()
 		filename := part.FileName()
 		if filename == "" {
-			fieldCount++
-			if fieldCount > maxMultipartFields {
-				_ = part.Close()
-				cleanup()
-				return nil, noop, newError(ErrInvalidChunkParams, "http", "too many form fields", http.StatusBadRequest, nil)
-			}
-			valBytes, readErr := io.ReadAll(io.LimitReader(part, maxTextFieldBytes+1))
-			_ = part.Close()
+			var buf bytes.Buffer
+			n, exceeded, readErr := copyBounded(&buf, part, httpMaxTextFieldBytes)
 			if readErr != nil {
 				cleanup()
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(readErr, &maxBytesErr) {
+					return nil, noop, newError(ErrChunkSizeExceeded, "http", "request body exceeds maximum allowed size", http.StatusRequestEntityTooLarge, readErr)
+				}
 				return nil, noop, newError(ErrUploadFailed, "http", "failed to read form field", http.StatusBadRequest, readErr)
 			}
-			if int64(len(valBytes)) > maxTextFieldBytes {
+			if exceeded {
 				cleanup()
 				return nil, noop, newError(ErrInvalidChunkParams, "http", "form field exceeds size limit", http.StatusRequestEntityTooLarge, nil)
 			}
+			totalTextBytes += n
+			if totalTextBytes > httpMultipartOverheadBytes {
+				cleanup()
+				return nil, noop, newError(ErrInvalidChunkParams, "http", "total form text exceeds size limit", http.StatusRequestEntityTooLarge, nil)
+			}
 			if name != "" {
-				req.Params[name] = string(valBytes)
+				req.Params[name] = buf.String()
 			}
 			continue
 		}
 
-		// File part: accept either the requested field or the first file when fileField == "".
+		// File part: reject extra unexpected file parts rather than draining unbounded bodies.
 		if req.File != nil || (fileField != "" && name != fileField) {
-			_ = part.Close()
-			continue
+			cleanup()
+			return nil, noop, newError(ErrInvalidChunkParams, "http", "unexpected file part in chunk upload request", http.StatusBadRequest, nil)
 		}
 
 		tmp, err := os.CreateTemp("", "chunkupload-http-*")
 		if err != nil {
-			_ = part.Close()
 			cleanup()
 			return nil, noop, newError(ErrChunkSave, "http", "failed to allocate temporary upload file", http.StatusInternalServerError, err)
 		}
 		tempPath = tmp.Name()
 
-		written, copyErr := io.Copy(tmp, io.LimitReader(part, limits.MaxChunkSize+1))
-		_ = part.Close()
+		written, exceeded, copyErr := copyBounded(tmp, part, limits.MaxChunkSize)
 		closeErr := tmp.Close()
 		if copyErr != nil {
 			cleanup()
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(copyErr, &maxBytesErr) {
+				return nil, noop, newError(ErrChunkSizeExceeded, "http", "request body exceeds maximum allowed size", http.StatusRequestEntityTooLarge, copyErr)
+			}
 			return nil, noop, newError(ErrUploadFailed, "http", "failed to read uploaded chunk", http.StatusBadRequest, copyErr)
 		}
 		if closeErr != nil {
 			cleanup()
 			return nil, noop, newError(ErrChunkSave, "http", "failed to close temporary upload file", http.StatusInternalServerError, closeErr)
 		}
-		if written > limits.MaxChunkSize {
+		if exceeded {
+			// Return promptly without calling part.Close() so Go does not drain the rest of the body.
 			cleanup()
 			return nil, noop, newError(ErrChunkSizeExceeded, "http", fmt.Sprintf("uploaded chunk exceeds maximum size of %d bytes", limits.MaxChunkSize), http.StatusRequestEntityTooLarge, nil)
 		}
@@ -399,6 +457,33 @@ func RequestFromHTTP(r *http.Request, fileField string, limits Limits) (*Request
 	}
 
 	return req, cleanup, nil
+}
+
+// copyBounded copies at most limit bytes from src to dst without ever adding 1
+// to math.MaxInt64. It returns (written, exceeded, err). If limit < 0, copying
+// is unbounded.
+func copyBounded(dst io.Writer, src io.Reader, limit int64) (int64, bool, error) {
+	if limit < 0 {
+		n, err := io.Copy(dst, src)
+		return n, false, err
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, limit))
+	if err != nil {
+		return n, false, err
+	}
+	if n < limit {
+		return n, false, nil
+	}
+	// Check whether src has at least one more byte past limit without integer overflow.
+	var probe [1]byte
+	extra, readErr := src.Read(probe[:])
+	if extra > 0 {
+		return n, true, nil
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return n, false, readErr
+	}
+	return n, false, nil
 }
 
 func clientIPFromHTTP(r *http.Request) string {

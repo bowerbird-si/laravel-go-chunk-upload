@@ -53,6 +53,7 @@ status = "covered"
 core = true
 tests = [
   "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "hardening_test.go::TestParseClearTimestampPHPSignGrammarAndStorageHelpers",
   "laravelchunkupload/conformance_test.go::TestAdapterConfigAndCommandMatchPHPFixtures",
   "testdata/conformance/config-defaults.json#config-clear-timestamp",
 ]
@@ -108,6 +109,7 @@ status = "covered"
 core = false
 tests = [
   "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "hardening_test.go::TestParallelLoggingDefaultSilentAndEnabledFields",
   "laravelchunkupload/adapter_test.go::TestConfigEnvParsingAndFailClosedStartup",
   "testdata/conformance/config-defaults.json#config-logging-enabled",
 ]
@@ -119,6 +121,7 @@ status = "covered"
 core = false
 tests = [
   "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelchunkupload/conformance_test.go::TestAdapterConfigAndCommandMatchPHPFixtures",
   "laravelchunkupload/adapter_test.go::TestHandlerRegistrationCustomAndOverride",
   "testdata/conformance/config-defaults.json#config-handlers-custom",
 ]
@@ -131,6 +134,7 @@ core = false
 tests = [
   "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
   "conformance_test.go::TestHandlerDetectionMatchesPHPFixtures",
+  "laravelchunkupload/conformance_test.go::TestAdapterConfigAndCommandMatchPHPFixtures",
   "laravelchunkupload/adapter_test.go::TestHandlerRegistrationCustomAndOverride",
   "testdata/conformance/config-defaults.json#config-handlers-override",
 ]
@@ -171,6 +175,7 @@ core = true
 tests = [
   "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
   "security_test.go::TestSecurityContentRangeValidationAndOverlapRejection",
+  "hardening_test.go::TestSecurityMalformedContentRangeFailsClosedInReceive",
   "testdata/conformance/handler-behavior.json#content-range-first-chunk",
   "testdata/conformance/handler-behavior.json#content-range-last-chunk",
 ]
@@ -238,6 +243,7 @@ core = false
 tests = [
   "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
   "conformance_test.go::TestHandlerDetectionMatchesPHPFixtures",
+  "hardening_test.go::TestSecurityParallelTotalChunksChangeAndDeclaredTotalMismatchRejected",
   "testdata/conformance/handler-behavior.json#ng-file-upload-first-chunk",
   "testdata/conformance/handler-detection.json#detect-ng-file-upload-current-exceeds-chunk-size-error",
 ]
@@ -286,7 +292,7 @@ tests = [
 
 [[ability]]
 id = "receiver.file_receiver"
-upstream = "FileReceiver::isUploaded() and receive() dispatch uploads and return false when missing"
+upstream = "FileReceiver::isUploaded() and receive() dispatch uploads (Go returns ErrMissingFile instead of PHP false when missing)"
 status = "covered"
 core = true
 tests = [
@@ -301,6 +307,7 @@ status = "covered"
 core = true
 tests = [
   "conformance_test.go::TestSaveFlowsMatchPHPFixtures",
+  "hardening_test.go::TestSecuritySingleUploadMeasuresActualStream",
   "testdata/conformance/save-flows.json#save-single-upload",
 ]
 
@@ -312,6 +319,7 @@ core = true
 tests = [
   "conformance_test.go::TestSaveFlowsMatchPHPFixtures",
   "security_test.go::TestSecurityContentRangeValidationAndOverlapRejection",
+  "hardening_test.go::TestSecurityCompletionRecordSurvivesConsumptionAndIdempotentRetries",
   "testdata/conformance/save-flows.json#save-content-range-sequential",
   "testdata/conformance/save-flows.json#save-plupload-sequential-with-restart",
 ]
@@ -324,6 +332,9 @@ core = true
 tests = [
   "conformance_test.go::TestSaveFlowsMatchPHPFixtures",
   "security_test.go::TestSecurityParallelMergeAtomicUnderConcurrency",
+  "hardening_test.go::TestSecurityParallelTotalChunksChangeAndDeclaredTotalMismatchRejected",
+  "hardening_test.go::TestFlowAndResumableRecoverAfterFinalChunkTimeout",
+  "hardening_test.go::TestSecurityCrossInstanceLockingAndContextCancel",
   "testdata/conformance/save-flows.json#save-dropzone-parallel-out-of-order",
   "testdata/conformance/save-flows.json#save-resumablejs-parallel-ten-chunks-natural-sort",
   "testdata/conformance/save-flows.json#save-flowjs-parallel",
@@ -346,12 +357,15 @@ tests = [
 
 [[ability]]
 id = "storage.old_chunk_files"
-upstream = "ChunkStorage::oldChunkFiles() and deleteEmptyDirectories() scan recursively, match .part files older than clear.timestamp, and clean empty parents"
+upstream = "ChunkStorage::oldChunkFiles(), files($rejectClosure), ChunkFile::move(), and deleteEmptyDirectories()"
 status = "covered"
 core = true
 tests = [
   "conformance_test.go::TestStorageAndClearMatchPHPFixtures",
   "security_test.go::TestSecurityClearIgnoresSymlinksAndStaysInsideChunksDir",
+  "hardening_test.go::TestParseClearTimestampPHPSignGrammarAndStorageHelpers",
+  "hardening_test.go::TestSecurityClearRechecksAgeUnderLockAndRestrictsStateCleanup",
+  "hardening_test.go::TestSecuritySymlinkedChunksDirRejected",
   "testdata/conformance/storage-and-clear.json#clear-mixed-tree-preserves-non-part-and-unrelated-empty-dirs",
 ]
 

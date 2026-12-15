@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -14,13 +15,62 @@ import (
 	chunkupload "github.com/bowerbird-si/laravel-go-chunk-upload"
 )
 
+const multipartOverheadBytes int64 = 1 << 20 // 1 MiB for multipart headers and form fields
+
+// ApplyRequestLimits tightens r's Laravel body/upload limits before multipart
+// parsing so oversized chunk requests are rejected by the framework before
+// staging large files on disk.
+//
+// It caps Uploads at cfg.Limits.MaxChunkSize + 1 MiB (never loosening an already
+// tighter route limit), Files at 1, Fields at 128, and non-file Body at 1 MiB.
+func ApplyRequestLimits(r *web.Request, cfg Config) {
+	if r == nil {
+		return
+	}
+	lim := r.Limits()
+	maxUploads := cfg.Limits.MaxChunkSize + multipartOverheadBytes
+	if maxUploads <= 0 || cfg.Limits.MaxChunkSize > chunkupload.HardMaxByteLimit-multipartOverheadBytes {
+		maxUploads = chunkupload.HardMaxByteLimit
+	}
+	if lim.Uploads <= 0 || lim.Uploads > maxUploads {
+		lim.Uploads = maxUploads
+	}
+	if lim.Files <= 0 || lim.Files > 1 {
+		lim.Files = 1
+	}
+	if lim.Fields <= 0 || lim.Fields > 128 {
+		lim.Fields = 128
+	}
+	if lim.Body <= 0 || lim.Body > multipartOverheadBytes {
+		lim.Body = multipartOverheadBytes
+	}
+	r.SetLimits(lim)
+}
+
+// LimitMiddleware returns a Laravel route middleware that calls
+// [ApplyRequestLimits] using the application's configured [Package] limits
+// before the route handler or body parser runs.
+func LimitMiddleware() web.Middleware {
+	return web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {
+		ApplyRequestLimits(r, ConfigFrom(r))
+		return next(r)
+	})
+}
+
 // ExtractRequest builds a framework-free [*chunkupload.Request] from a
 // Laravel for Go [*web.Request], combining headers, query parameters, parsed
 // multipart/form fields, client IP, User-Agent, optional session ID, and the
 // uploaded file at fileField (or the first uploaded file when fileField == "").
+//
+// Duplicate Content-Range headers are rejected with
+// [chunkupload.ErrInvalidContentRange].
 func ExtractRequest(r *web.Request, fileField string) (*chunkupload.Request, error) {
 	if r == nil {
 		return nil, chunkupload.ErrMissingFile
+	}
+
+	if vals := r.Header.Values(chunkupload.HeaderContentRange); len(vals) > 1 {
+		return nil, fmt.Errorf("%w: duplicate Content-Range headers", chunkupload.ErrInvalidContentRange)
 	}
 
 	req := &chunkupload.Request{
@@ -49,6 +99,9 @@ func ExtractRequest(r *web.Request, fileField string) (*chunkupload.Request, err
 
 	bound, err := r.Bind[map[string]any]()
 	if err != nil {
+		if isPayloadTooLarge(err) {
+			return nil, fmt.Errorf("%w: request body exceeds maximum upload limit", chunkupload.ErrChunkSizeExceeded)
+		}
 		return nil, err
 	}
 
@@ -114,9 +167,17 @@ func ExtractRequest(r *web.Request, fileField string) (*chunkupload.Request, err
 
 // NewReceiver constructs a [*chunkupload.FileReceiver] bound to r and the
 // application's configured [Package] storage and handler factory.
-// Pass fileField as the multipart field name (for example "file"), or "" to
-// select the first uploaded file (matching PHP's FileReceiver container binding).
+//
+// It tightens r's framework upload limits via [ApplyRequestLimits] before
+// reading the multipart body. Pass fileField as the multipart field name (for
+// example "file"), or "" to select the first uploaded file (matching PHP's
+// FileReceiver container binding).
 func NewReceiver(r *web.Request, fileField string, opts ...chunkupload.ReceiverOption) (*chunkupload.FileReceiver, error) {
+	if r == nil {
+		return nil, chunkupload.ErrMissingFile
+	}
+	ApplyRequestLimits(r, ConfigFrom(r))
+
 	cs, err := StorageFrom(r)
 	if err != nil {
 		return nil, err
@@ -143,7 +204,16 @@ func Receive(r *web.Request, fileField string, opts ...chunkupload.ReceiverOptio
 
 // HasChunk checks whether the chunk described by r's query/form parameters has
 // already been stored (for Resumable.js and Flow.js GET chunk-existence checks).
+//
+// Pass optional ownerID via [HasChunkForOwner] when routes bind uploads to an
+// authenticated user via [chunkupload.WithOwnerID].
 func HasChunk(r *web.Request, originalName string) (bool, error) {
+	return HasChunkForOwner(r, originalName, "")
+}
+
+// HasChunkForOwner checks whether the chunk described by r has already been
+// stored for an upload bound to ownerID (matching [chunkupload.WithOwnerID]).
+func HasChunkForOwner(r *web.Request, originalName, ownerID string) (bool, error) {
 	cs, err := StorageFrom(r)
 	if err != nil {
 		return false, err
@@ -152,6 +222,7 @@ func HasChunk(r *web.Request, originalName string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	req.OwnerID = ownerID
 	return chunkupload.HasChunk(r.Context(), req, originalName, cs, FactoryFrom(r))
 }
 
@@ -170,6 +241,18 @@ func ErrorResponse(err error) *web.Response {
 	})
 	res.Status = chunkupload.HTTPStatus(err)
 	return res
+}
+
+func isPayloadTooLarge(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return true
+	}
+	var withStatus interface {
+		error
+		StatusCode() int
+	}
+	return errors.As(err, &withStatus) && withStatus.StatusCode() == http.StatusRequestEntityTooLarge
 }
 
 func publicErrorMessage(err error) string {
@@ -194,6 +277,8 @@ func publicErrorMessage(err error) string {
 		return "The upload has already been completed."
 	case errors.Is(err, chunkupload.ErrMissingChunkFiles):
 		return "One or more upload chunks are missing."
+	case errors.Is(err, chunkupload.ErrInvalidPath):
+		return "The storage path is invalid."
 	default:
 		return "The chunk upload could not be processed."
 	}

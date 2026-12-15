@@ -3,6 +3,7 @@ package chunkupload
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"path"
 	"strconv"
@@ -58,6 +59,10 @@ const (
 	// DefaultMaxTotalSize is the default maximum assembled file size (500 MiB).
 	DefaultMaxTotalSize int64 = 500 << 20
 
+	// HardMaxByteLimit is the maximum accepted value for MaxChunkSize and MaxTotalSize,
+	// leaving safe headroom below math.MaxInt64 for multipart framing overhead.
+	HardMaxByteLimit int64 = math.MaxInt64 - (64 << 20)
+
 	// DefaultMaxChunks is the default maximum number of chunks per upload.
 	DefaultMaxChunks = 1000
 
@@ -100,13 +105,14 @@ func DefaultLimits() Limits {
 	}
 }
 
-// Validate checks that every quota in l is positive and internally consistent.
+// Validate checks that every quota in l is positive, bounded below
+// [HardMaxByteLimit], and internally consistent.
 func (l Limits) Validate() error {
-	if l.MaxChunkSize <= 0 {
-		return newError(ErrInvalidConfig, "config", "MaxChunkSize must be positive", http.StatusInternalServerError, nil)
+	if l.MaxChunkSize <= 0 || l.MaxChunkSize > HardMaxByteLimit {
+		return newError(ErrInvalidConfig, "config", "MaxChunkSize must be positive and within safe bounds", http.StatusInternalServerError, nil)
 	}
-	if l.MaxTotalSize <= 0 {
-		return newError(ErrInvalidConfig, "config", "MaxTotalSize must be positive", http.StatusInternalServerError, nil)
+	if l.MaxTotalSize <= 0 || l.MaxTotalSize > HardMaxByteLimit {
+		return newError(ErrInvalidConfig, "config", "MaxTotalSize must be positive and within safe bounds", http.StatusInternalServerError, nil)
 	}
 	if l.MaxTotalSize < l.MaxChunkSize {
 		return newError(ErrInvalidConfig, "config", "MaxTotalSize must be greater than or equal to MaxChunkSize", http.StatusInternalServerError, nil)
@@ -221,7 +227,7 @@ func (c Config) Validate() error {
 		now := time.Unix(1_700_000_000, 0).UTC()
 		cutoff, err := ParseClearTimestamp(c.ClearTimestamp, now)
 		if err != nil {
-			return newError(ErrInvalidConfig, "config", fmt.Sprintf("invalid ClearTimestamp %q: %v", c.ClearTimestamp, err), http.StatusInternalServerError, err)
+			return newError(ErrInvalidConfig, "config", fmt.Sprintf("invalid ClearTimestamp %q", c.ClearTimestamp), http.StatusInternalServerError, err)
 		}
 		if cutoff.After(now) {
 			return newError(ErrInvalidConfig, "config", "ClearTimestamp must not point into the future", http.StatusInternalServerError, nil)
@@ -292,9 +298,10 @@ func SanitizeChunksDir(dir string) (string, error) {
 	return cleaned, nil
 }
 
-// ParseClearTimestamp evaluates a PHP-style relative time expression such as
-// "-3 HOURS", "-30 minutes", "-1 day 2 hours", or a Go duration string such as
-// "-3h" relative to now.
+// ParseClearTimestamp evaluates a PHP strtotime-style relative time expression
+// such as "-3 HOURS", "-30 minutes", "-1 day -2 hours", "-1 day 2 hours"
+// (where unsigned terms are positive, matching PHP strtotime), or a Go duration
+// string such as "-3h" relative to now.
 func ParseClearTimestamp(expr string, now time.Time) (time.Time, error) {
 	trimmed := strings.TrimSpace(expr)
 	if trimmed == "" {
@@ -310,6 +317,10 @@ func ParseClearTimestamp(expr string, now time.Time) (time.Time, error) {
 	// Support Go durations like "-3h" or "-30m" directly when no whitespace is present.
 	if !strings.ContainsAny(trimmed, " \t\r\n") {
 		if d, err := time.ParseDuration(trimmed); err == nil {
+			const maxOffset = 100 * 365 * 24 * time.Hour
+			if d > maxOffset || d < -maxOffset {
+				return time.Time{}, newError(ErrInvalidConfig, "clear-timestamp", "offset exceeds safe bounds", http.StatusInternalServerError, nil)
+			}
 			return now.Add(d), nil
 		}
 	}
@@ -321,24 +332,14 @@ func ParseClearTimestamp(expr string, now time.Time) (time.Time, error) {
 
 	const maxOffset = 100 * 365 * 24 * time.Hour // 100 years safety bound
 	var total time.Duration
-	sign := int64(1)
 	for i := 0; i < len(tokens); i += 2 {
 		numTok := tokens[i]
 		unitTok := strings.ToLower(tokens[i+1])
 
-		hasExplicitSign := strings.HasPrefix(numTok, "-") || strings.HasPrefix(numTok, "+")
+		// Each term carries its own sign (unsigned terms are positive, matching PHP strtotime).
 		val, err := strconv.ParseInt(numTok, 10, 64)
 		if err != nil {
 			return time.Time{}, newError(ErrInvalidConfig, "clear-timestamp", fmt.Sprintf("invalid offset value %q", numTok), http.StatusInternalServerError, err)
-		}
-		if hasExplicitSign {
-			if val < 0 {
-				sign = -1
-			} else {
-				sign = 1
-			}
-		} else if sign < 0 {
-			val = -val
 		}
 
 		var unit time.Duration

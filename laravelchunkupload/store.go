@@ -19,6 +19,12 @@ import (
 
 // DiskStore adapts a Laravel for Go [*storage.Disk] to [chunkupload.Store],
 // confining every operation strictly beneath the configured chunks directory.
+//
+// DiskStore serializes uploads with an in-process per-key lock table (suitable
+// for single-process deployments on remote disks such as S3). For local disks
+// registered with [Package], [StorageFrom] automatically uses
+// [chunkupload.LocalStore] to enforce verified symlink-free containment,
+// atomic rmdir pruning, and cross-process advisory file locks on Unix.
 type DiskStore struct {
 	disk      *storage.Disk
 	chunksDir string
@@ -31,7 +37,7 @@ type lockTable struct {
 }
 
 type diskKeyLock struct {
-	mu   sync.Mutex
+	sem  chan struct{}
 	refs int
 }
 
@@ -46,7 +52,7 @@ func (lt *lockTable) lock(ctx context.Context, key string) (func(), error) {
 	lt.mu.Lock()
 	kl := lt.locks[key]
 	if kl == nil {
-		kl = &diskKeyLock{}
+		kl = &diskKeyLock{sem: make(chan struct{}, 1)}
 		lt.locks[key] = kl
 	}
 	kl.refs++
@@ -61,17 +67,17 @@ func (lt *lockTable) lock(ctx context.Context, key string) (func(), error) {
 		lt.mu.Unlock()
 	}
 
-	kl.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		kl.mu.Unlock()
+	select {
+	case kl.sem <- struct{}{}:
+	case <-ctx.Done():
 		releaseRef()
-		return nil, err
+		return nil, ctx.Err()
 	}
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			kl.mu.Unlock()
+			<-kl.sem
 			releaseRef()
 		})
 	}, nil
@@ -121,10 +127,13 @@ func (s *DiskStore) WriteAtomic(ctx context.Context, relPath string, r io.Reader
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if maxBytes > chunkupload.HardMaxByteLimit {
+		return 0, fmt.Errorf("%w: maxBytes exceeds safe ceiling", chunkupload.ErrInvalidConfig)
+	}
 
 	tmp, err := os.CreateTemp("", "laravelchunkupload-stage-*")
 	if err != nil {
-		return 0, fmt.Errorf("%w: create staging file: %v", chunkupload.ErrChunkSave, err)
+		return 0, &sanitizedStoreError{sentinel: chunkupload.ErrChunkSave, msg: "failed to create staging file", cause: err}
 	}
 	tmpPath := tmp.Name()
 	defer func() {
@@ -132,23 +141,22 @@ func (s *DiskStore) WriteAtomic(ctx context.Context, relPath string, r io.Reader
 		_ = os.Remove(tmpPath)
 	}()
 
-	var written int64
+	limit := int64(-1)
 	if maxBytes > 0 {
-		written, err = io.Copy(tmp, io.LimitReader(r, maxBytes+1))
-	} else {
-		written, err = io.Copy(tmp, r)
+		limit = maxBytes
 	}
-	if err != nil {
-		return 0, fmt.Errorf("%w: read chunk stream: %v", chunkupload.ErrChunkSave, err)
+	written, exceeded, copyErr := copyBounded(tmp, r, limit)
+	if copyErr != nil {
+		return 0, &sanitizedStoreError{sentinel: chunkupload.ErrChunkSave, msg: "failed to read chunk stream", cause: copyErr}
 	}
-	if maxBytes > 0 && written > maxBytes {
+	if exceeded {
 		return 0, fmt.Errorf("%w: stream exceeded limit of %d bytes", chunkupload.ErrChunkSizeExceeded, maxBytes)
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return 0, fmt.Errorf("%w: rewind staging file: %v", chunkupload.ErrChunkSave, err)
+		return 0, &sanitizedStoreError{sentinel: chunkupload.ErrChunkSave, msg: "failed to rewind staging file", cause: err}
 	}
 	if err := s.disk.WriteStream(ctx, fullPath, tmp); err != nil {
-		return 0, fmt.Errorf("%w: write to storage disk: %v", chunkupload.ErrChunkSave, err)
+		return 0, &sanitizedStoreError{sentinel: chunkupload.ErrChunkSave, msg: "failed to write to storage disk", cause: err}
 	}
 	return written, nil
 }
@@ -188,18 +196,17 @@ func (s *DiskStore) Delete(ctx context.Context, relPath string) error {
 	return s.disk.Delete(ctx, fullPath)
 }
 
-// DeleteDir implements [chunkupload.Store]. Only deletes an empty subdirectory
-// strictly beneath the chunks directory.
+// DeleteDir implements [chunkupload.Store].
+//
+// Because Laravel's [*storage.Disk] does not expose an atomic non-recursive
+// rmdir operation, DiskStore validates relDir and avoids invoking recursive
+// DeleteDirectory after a non-atomic emptiness check. Local disks configured
+// through [Package] use [chunkupload.LocalStore] where DeleteDir is atomic.
 func (s *DiskStore) DeleteDir(ctx context.Context, relDir string) error {
-	fullDir, err := s.qualify(relDir, false)
-	if err != nil {
+	if _, err := s.qualify(relDir, false); err != nil {
 		return err
 	}
-	empty, err := s.DirIsEmpty(ctx, relDir)
-	if err != nil || !empty {
-		return err
-	}
-	return s.disk.DeleteDirectory(ctx, fullDir)
+	return ctx.Err()
 }
 
 // DeleteDirAll implements [chunkupload.Store]. Never deletes the chunks root itself.
@@ -299,7 +306,12 @@ func (s *DiskStore) Lock(ctx context.Context, uploadKey string) (func(), error) 
 
 // StoreAs streams a completed [*chunkupload.SavedFile] to destinationDisk at
 // directory/name, then deletes the temporary merged chunk file when removeSource
-// is true. Never pass the untrusted ClientOriginalName directly as name.
+// is true.
+//
+// Both name (a single safe segment without slashes) and directory (an optional
+// strictly relative path without leading or trailing slashes) are validated
+// against raw input before joining. Never pass the untrusted ClientOriginalName
+// directly as name.
 func StoreAs(ctx context.Context, saved *chunkupload.SavedFile, destinationDisk *storage.Disk, directory, name string, removeSource bool) (string, error) {
 	if saved == nil {
 		return "", chunkupload.ErrMissingFile
@@ -307,18 +319,16 @@ func StoreAs(ctx context.Context, saved *chunkupload.SavedFile, destinationDisk 
 	if destinationDisk == nil {
 		return "", fmt.Errorf("%w: destination disk must not be nil", chunkupload.ErrInvalidConfig)
 	}
-	cleanName, err := chunkupload.CleanRelativePath(name, false)
-	if err != nil || strings.ContainsRune(cleanName, '/') {
-		return "", fmt.Errorf("%w: target filename must be a single safe path segment", chunkupload.ErrInvalidPath)
+	if err := validateDestinationName(name); err != nil {
+		return "", err
 	}
 
-	destPath := cleanName
-	if dir := strings.Trim(directory, "/"); dir != "" {
-		cleanDir, err := chunkupload.CleanRelativePath(dir, false)
-		if err != nil {
+	destPath := name
+	if directory != "" {
+		if err := validateDestinationDirectory(directory); err != nil {
 			return "", err
 		}
-		destPath = cleanDir + "/" + cleanName
+		destPath = directory + "/" + name
 	}
 
 	rc, err := saved.Open(ctx)
@@ -328,10 +338,10 @@ func StoreAs(ctx context.Context, saved *chunkupload.SavedFile, destinationDisk 
 	writeErr := destinationDisk.WriteStream(ctx, destPath, rc)
 	closeErr := rc.Close()
 	if writeErr != nil {
-		return "", writeErr
+		return "", &sanitizedStoreError{sentinel: chunkupload.ErrChunkSave, msg: "failed to write assembled upload to destination disk", cause: writeErr}
 	}
 	if closeErr != nil {
-		return "", closeErr
+		return "", &sanitizedStoreError{sentinel: chunkupload.ErrChunkSave, msg: "failed to close assembled upload stream", cause: closeErr}
 	}
 	if removeSource {
 		_ = saved.Remove(ctx)
@@ -352,6 +362,28 @@ func Store(ctx context.Context, saved *chunkupload.SavedFile, destinationDisk *s
 	return StoreAs(ctx, saved, destinationDisk, directory, name, true)
 }
 
+func validateDestinationName(name string) error {
+	if name == "" || strings.ContainsAny(name, "/\\\x00") || name == "." || name == ".." {
+		return fmt.Errorf("%w: target filename must be a single safe path segment", chunkupload.ErrInvalidPath)
+	}
+	clean, err := chunkupload.CleanRelativePath(name, false)
+	if err != nil || clean != name || strings.ContainsRune(clean, '/') {
+		return fmt.Errorf("%w: target filename must be a single safe path segment", chunkupload.ErrInvalidPath)
+	}
+	return nil
+}
+
+func validateDestinationDirectory(directory string) error {
+	if strings.HasPrefix(directory, "/") || strings.HasSuffix(directory, "/") || strings.ContainsAny(directory, "\\\x00") || strings.Contains(directory, "//") {
+		return fmt.Errorf("%w: target directory must be a clean relative path without leading or trailing slashes", chunkupload.ErrInvalidPath)
+	}
+	clean, err := chunkupload.CleanRelativePath(directory, false)
+	if err != nil || clean != directory {
+		return fmt.Errorf("%w: target directory must be a clean relative path", chunkupload.ErrInvalidPath)
+	}
+	return nil
+}
+
 func isSafeExt(ext string) bool {
 	if len(ext) == 0 || len(ext) > 16 {
 		return false
@@ -363,4 +395,48 @@ func isSafeExt(ext string) bool {
 		}
 	}
 	return true
+}
+
+// copyBounded copies at most limit bytes from src to dst without ever adding 1
+// to math.MaxInt64.
+func copyBounded(dst io.Writer, src io.Reader, limit int64) (int64, bool, error) {
+	if limit < 0 {
+		n, err := io.Copy(dst, src)
+		return n, false, err
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, limit))
+	if err != nil {
+		return n, false, err
+	}
+	if n < limit {
+		return n, false, nil
+	}
+	var probe [1]byte
+	extra, readErr := src.Read(probe[:])
+	if extra > 0 {
+		return n, true, nil
+	}
+	if errors.Is(readErr, io.EOF) {
+		return n, false, nil
+	}
+	return n, false, readErr
+}
+
+// sanitizedStoreError exposes a stable, path-free Error() string while
+// preserving sentinel matching and the underlying cause via Unwrap().
+type sanitizedStoreError struct {
+	sentinel error
+	msg      string
+	cause    error
+}
+
+func (e *sanitizedStoreError) Error() string {
+	return "laravelchunkupload: " + e.msg
+}
+
+func (e *sanitizedStoreError) Unwrap() []error {
+	if e.cause == nil {
+		return []error{e.sentinel}
+	}
+	return []error{e.sentinel, e.cause}
 }

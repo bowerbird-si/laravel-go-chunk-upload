@@ -398,7 +398,7 @@ func (h *ContentRangeHandler) ChunkFileName() string {
 // UploadKey implements [Handler].
 func (h *ContentRangeHandler) UploadKey() string {
 	total := strconv.FormatInt(h.cr.Total, 10)
-	return DeriveStorageKey(h.ID(), h.originalName, h.req, h.cfg, total)
+	return DeriveStorageKey(string(h.Kind()), h.originalName, h.req, h.cfg, total)
 }
 
 // ChunkIndex implements [Handler].
@@ -539,7 +539,7 @@ func (h *ChunksInRequestHandler) ChunkFileName() string {
 // UploadKey implements [Handler].
 func (h *ChunksInRequestHandler) UploadKey() string {
 	total := strconv.Itoa(h.totalChunks)
-	return DeriveStorageKey(h.ID(), h.originalName, h.req, h.cfg, total)
+	return DeriveStorageKey(string(h.Kind()), h.originalName, h.req, h.cfg, total)
 }
 
 // ChunkIndex implements [Handler].
@@ -679,7 +679,7 @@ func (h *FlowJSHandler) ChunkFileName() string {
 
 // UploadKey implements [Handler].
 func (h *FlowJSHandler) UploadKey() string {
-	return DeriveStorageKey(h.ID(), h.originalName, h.req, h.cfg, h.fileUUID)
+	return DeriveStorageKey(string(h.Kind()), h.originalName, h.req, h.cfg, h.fileUUID)
 }
 
 // ChunkIndex implements [Handler].
@@ -825,7 +825,7 @@ func (h *ResumableJSHandler) ChunkFileName() string {
 
 // UploadKey implements [Handler].
 func (h *ResumableJSHandler) UploadKey() string {
-	return DeriveStorageKey(h.ID(), h.originalName, h.req, h.cfg, h.fileUUID)
+	return DeriveStorageKey(string(h.Kind()), h.originalName, h.req, h.cfg, h.fileUUID)
 }
 
 // ChunkIndex implements [Handler].
@@ -987,7 +987,7 @@ func (h *DropZoneHandler) ChunkFileName() string {
 
 // UploadKey implements [Handler].
 func (h *DropZoneHandler) UploadKey() string {
-	return DeriveStorageKey(h.ID(), h.originalName, h.req, h.cfg, h.fileUUID)
+	return DeriveStorageKey(string(h.Kind()), h.originalName, h.req, h.cfg, h.fileUUID)
 }
 
 // ChunkIndex implements [Handler].
@@ -1075,6 +1075,12 @@ func NewChunksInRequestSimpleHandler(req *Request, originalName string, cfg Conf
 
 // Kind implements [Handler].
 func (h *ChunksInRequestSimpleHandler) Kind() HandlerKind { return HandlerChunksInRequestSimple }
+
+// UploadKey implements [Handler].
+func (h *ChunksInRequestSimpleHandler) UploadKey() string {
+	total := strconv.Itoa(h.totalChunks)
+	return DeriveStorageKey(string(h.Kind()), h.originalName, h.req, h.cfg, total)
+}
 
 // ---------------------------------------------------------------------------
 // 7. NgFileUploadHandler (ng-file-upload)
@@ -1189,6 +1195,12 @@ func NewNgFileUploadHandler(req *Request, originalName string, cfg Config) *NgFi
 
 // Kind implements [Handler].
 func (h *NgFileUploadHandler) Kind() HandlerKind { return HandlerNgFileUpload }
+
+// UploadKey implements [Handler].
+func (h *NgFileUploadHandler) UploadKey() string {
+	total := strconv.Itoa(h.totalChunks)
+	return DeriveStorageKey(string(h.Kind()), h.originalName, h.req, h.cfg, total)
+}
 
 // DeclaredTotalSize implements [Handler].
 func (h *NgFileUploadHandler) DeclaredTotalSize() (int64, bool) { return h.totalSize, h.hasSizes }

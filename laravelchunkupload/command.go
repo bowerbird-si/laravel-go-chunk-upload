@@ -39,7 +39,8 @@ func (*ClearChunksCommand) Run(ctx context.Context, c *console.Console) error {
 	}
 
 	for _, fail := range res.Failed {
-		c.Errorf("> chunk not deleted: %s due an error: %v", fail.Path, fail.Err)
+		// Emit only the relative chunk path and sanitized category, never raw OS paths.
+		c.Errorf("> chunk not deleted: %s (%s)", fail.Path, publicErrorMessage(fail.Err))
 	}
 
 	noun := "files"

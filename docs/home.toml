@@ -16,7 +16,7 @@ text = "Caps per-chunk size, total upload size, and chunk count before writing, 
 
 [[feature]]
 title = "Atomic parallel assembly"
-text = "Synchronizes concurrent chunk writes and merges per upload key, commits chunks and final files via temp-file rename, and delivers each completed upload exactly once."
+text = "Synchronizes concurrent chunk writes and merges with immutable manifests and per-upload locking (cross-process flock on Unix local disks; single-process on remote disks), delivering each upload once."
 
 [[feature]]
 title = "Stdlib-only core plus Laravel adapter"
@@ -49,12 +49,16 @@ route.Post("/uploads", func(r *web.Request) *web.Response {
 '''
 
 [[example]]
-title = "Support Resumable.js GET chunk probes"
+title = "Support Resumable.js and Flow.js GET probes"
 text = "Answer Resumable.js or Flow.js testChunks GET requests with HasChunk."
 lang = "go"
 code = '''
 route.Get("/uploads", func(r *web.Request) *web.Response {
-	exists, err := laravelchunkupload.HasChunk(r, r.URL.Query().Get("resumableFilename"))
+	name := r.URL.Query().Get("flowFilename")
+	if name == "" {
+		name = r.URL.Query().Get("resumableFilename")
+	}
+	exists, err := laravelchunkupload.HasChunk(r, name)
 	if err != nil {
 		return laravelchunkupload.ErrorResponse(err)
 	}

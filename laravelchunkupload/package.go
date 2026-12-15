@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/schedule"
 	"go.laravel.com/storage"
 
@@ -63,15 +65,39 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		return fmt.Errorf("laravelchunkupload: %w", err)
 	}
 
-	if _, ok := app.Config().Filesystems.Disks[cfg.Disk]; !ok {
+	diskCfg, ok := app.Config().Filesystems.Disks[cfg.Disk]
+	if !ok {
 		return fmt.Errorf("laravelchunkupload: %w: disk %q is not defined in config.Filesystems.Disks", chunkupload.ErrInvalidConfig, cfg.Disk)
 	}
 
+	coreCfg := cfg.ToCoreConfig()
+
+	// For local filesystem disks, anchor chunk operations in a verified os.Root
+	// LocalStore under the disk's configured Root so symlink components in
+	// ChunksDir are rejected, DeleteDir uses atomic rmdir, and upload locks use
+	// persistent cross-process flock stripes shared across workers and uploads:clear.
+	var localStore *chunkupload.LocalStore
+	if localDisk, isLocal := diskCfg.(config.LocalDisk); isLocal {
+		localRoot := localDisk.Root
+		if localRoot != "" && !filepath.IsAbs(localRoot) && app.Config().App.BasePath != "" {
+			localRoot = filepath.Join(app.Config().App.BasePath, localRoot)
+		}
+		if localRoot == "" {
+			return fmt.Errorf("laravelchunkupload: %w: local disk %q has an empty Root", chunkupload.ErrInvalidConfig, cfg.Disk)
+		}
+		var err error
+		localStore, err = chunkupload.NewLocalStore(localRoot, coreCfg.ChunksDir)
+		if err != nil {
+			return fmt.Errorf("laravelchunkupload: %w", err)
+		}
+	}
+
 	svc := &service{
-		config:  cfg,
-		coreCfg: cfg.ToCoreConfig(),
-		factory: cfg.BuildFactory(),
-		locks:   newLockTable(),
+		config:     cfg,
+		coreCfg:    coreCfg,
+		factory:    cfg.BuildFactory(),
+		locks:      newLockTable(),
+		localStore: localStore,
 	}
 
 	app.Services(svc)
@@ -91,10 +117,11 @@ func (p *Package) Register(app *laravel.Registrar) error {
 }
 
 type service struct {
-	config  Config
-	coreCfg chunkupload.Config
-	factory *chunkupload.HandlerFactory
-	locks   *lockTable
+	config     Config
+	coreCfg    chunkupload.Config
+	factory    *chunkupload.HandlerFactory
+	locks      *lockTable
+	localStore *chunkupload.LocalStore
 }
 
 func serviceFrom(ctx context.Context) *service {
@@ -113,13 +140,27 @@ func FactoryFrom(ctx context.Context) *chunkupload.HandlerFactory {
 
 // StorageFrom resolves the application's configured chunk storage disk into a
 // [*chunkupload.ChunkStorage].
+//
+// When the configured disk is a [config.LocalDisk], StorageFrom uses an
+// [chunkupload.LocalStore] anchored at the disk's root directory with verified
+// symlink-free chunks containment, atomic rmdir cleanup, and cross-process flock
+// upload locking on Unix. For remote object disks (such as S3 or CloudDisk),
+// StorageFrom adapts the Laravel [*storage.Disk] via [DiskStore] using
+// single-process upload locking.
+//
 // PHP equivalent: ChunkStorage::storage().
 func StorageFrom(ctx context.Context) (*chunkupload.ChunkStorage, error) {
 	svc := serviceFrom(ctx)
-	disk := storage.From(ctx).Disk(svc.config.Disk)
-	store, err := newDiskStoreWithLocks(disk, svc.coreCfg.ChunksDir, svc.locks)
-	if err != nil {
-		return nil, err
+	var store chunkupload.Store
+	if svc.localStore != nil {
+		store = svc.localStore
+	} else {
+		disk := storage.From(ctx).Disk(svc.config.Disk)
+		var err error
+		store, err = newDiskStoreWithLocks(disk, svc.coreCfg.ChunksDir, svc.locks)
+		if err != nil {
+			return nil, err
+		}
 	}
 	cs, err := chunkupload.NewChunkStorage(store, svc.coreCfg)
 	if err != nil {

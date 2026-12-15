@@ -73,6 +73,14 @@ func TestAdapterConfigAndCommandMatchPHPFixtures(t *testing.T) {
 			if defaults.LoggingEnabled != tc.Default {
 				t.Errorf("%s: got %v, want %v", tc.ID, defaults.LoggingEnabled, tc.Default)
 			}
+		case "config-handlers-custom":
+			if len(defaults.CustomHandlers) != 0 {
+				t.Errorf("%s: default CustomHandlers len=%d, want 0", tc.ID, len(defaults.CustomHandlers))
+			}
+		case "config-handlers-override":
+			if len(defaults.OverrideHandlers) != 0 {
+				t.Errorf("%s: default OverrideHandlers len=%d, want 0", tc.ID, len(defaults.OverrideHandlers))
+			}
 		case "command-clear-signature":
 			if cmd.Name() != tc.Name {
 				t.Errorf("command name = %q, want %q", cmd.Name(), tc.Name)

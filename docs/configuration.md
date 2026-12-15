@@ -13,7 +13,7 @@ Configure storage disks, chunk directories, security quotas, naming scope, debug
 | `CHUNK_UPLOAD_CLEAR_TIMESTAMP` | `ClearTimestamp` | `-3 HOURS` | Relative age expression for `uploads:clear` |
 | `CHUNK_UPLOAD_CLEAR_SCHEDULE_ENABLED` | `ScheduleEnabled` | `true` | Schedule `uploads:clear` automatically |
 | `CHUNK_UPLOAD_CLEAR_SCHEDULE_CRON` | `ScheduleCron` | `25 * * * *` | Five-field cron schedule for `uploads:clear` |
-| `CHUNK_UPLOAD_USE_SESSION` | `UseSessionForName` | `true` | Scope chunk keys by active session ID (falls back to browser info when no session is attached) |
+| `CHUNK_UPLOAD_USE_SESSION` | `UseSessionForName` | `true` | Scope chunk keys by active session ID (falls back to browser info when `true` and no session is attached) |
 | `CHUNK_UPLOAD_USE_BROWSER` | `UseBrowserInfoForName` | `false` | Scope chunk keys by client IP and `User-Agent` |
 | `CHUNK_UPLOAD_LOGGING_ENABLED` | `LoggingEnabled` | `false` | Emit structured `slog` events for parallel chunks and merges |
 | `CHUNK_UPLOAD_PARALLEL_POLL_TIMEOUT` | `ParallelPollTimeout` | `500ms` | Wait budget on final chunk for sibling parallel chunks |
@@ -22,9 +22,11 @@ Configure storage disks, chunk directories, security quotas, naming scope, debug
 | `CHUNK_UPLOAD_MAX_TOTAL_SIZE` | `Limits.MaxTotalSize` | `524288000` (500 MiB) | Maximum assembled bytes per upload |
 | `CHUNK_UPLOAD_MAX_CHUNKS` | `Limits.MaxChunks` | `1000` | Maximum chunks allowed per upload (`1..100000`) |
 
+> **Client scope note:** Browser fallback activates when `UseSessionForName` is `true` and no session ID is present (matching PHP). Setting `UseSessionForName = false` while leaving `UseBrowserInfoForName = false` disables both client scopes. On authenticated or sessionless routes, pass `chunkupload.WithOwnerID(userID)` (and `laravelchunkupload.HasChunkForOwner` for GET probes) to bind uploads to the authenticated owner.
+
 ## Clear timestamp format
 
-`ClearTimestamp` accepts PHP-style relative negative offsets (for example `"-3 HOURS"`, `"-30 minutes"`, `"-1 day 2 hours"`, `"-2 weeks"`) as well as negative Go durations (for example `"-3h"`, `"-45m"`). Startup validation rejects future timestamps so a misconfiguration cannot erase active uploads. You can also set `Config.ClearMaxAge` directly in Go.
+`ClearTimestamp` accepts PHP-style relative offsets matching PHP's `strtotime` sign grammar — each term carries its own sign, with unsigned terms positive (`"-1 day 2 hours"` evaluates to `-22h`, while `"-1 day -2 hours"` evaluates to `-26h`) — as well as negative Go durations (`"-3h"`, `"-45m"`). Startup validation rejects expressions that resolve in the future so a misconfiguration cannot erase active uploads. You can also set `Config.ClearMaxAge` directly in Go.
 
 ## Cleaning stale chunks (`uploads:clear`)
 
@@ -36,7 +38,7 @@ Run it manually with:
 go run . uploads:clear
 ```
 
-The command scans strictly inside `ChunksDir`, deletes only `.part` files whose modification time is older than the configured cutoff, and removes empty upload directories left behind by deleted `.part` files. Non-`.part` files and unrelated directories remain untouched.
+The command scans strictly inside `ChunksDir`, locks each recognized upload key and re-checks modification time before deleting `.part` files older than the configured cutoff, expires old `.state` manifests inside recognized upload directories, and prunes empty upload directories on local disks. Non-`.part` files and unrelated directories remain untouched.
 
 ## Configuring via Go callbacks
 

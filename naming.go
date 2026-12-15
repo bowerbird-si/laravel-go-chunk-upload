@@ -93,16 +93,25 @@ func CreateChunkFileName(
 }
 
 // DeriveStorageKey computes a fixed-length, lowercase hexadecimal SHA-256 key
-// (64 characters matching [0-9a-f]) from length-prefixed upload scope components.
+// (64 characters matching [0-9a-f]) from length-prefixed upload scope components
+// (concrete protocol identifier, original filename, optional authenticated
+// OwnerID, session/browser scope, and upload token).
 //
 // Because only hex digits leave this function, client-supplied filenames,
 // identifiers, headers, and session IDs can never introduce path separators,
 // "..", NUL bytes, control characters, or OS-reserved filenames into storage paths.
-func DeriveStorageKey(handlerID, clientOriginalName string, req *Request, cfg Config, uploadToken string) string {
+func DeriveStorageKey(protocolID, clientOriginalName string, req *Request, cfg Config, uploadToken string) string {
 	h := sha256.New()
-	writeLenPrefixed(h, "chunkupload-v1")
-	writeLenPrefixed(h, handlerID)
+	writeLenPrefixed(h, "chunkupload-v2")
+	writeLenPrefixed(h, protocolID)
 	writeLenPrefixed(h, clientOriginalName)
+
+	if req != nil && req.OwnerID != "" {
+		writeLenPrefixed(h, "owner")
+		writeLenPrefixed(h, req.OwnerID)
+	} else {
+		writeLenPrefixed(h, "no-owner")
+	}
 
 	useSession := cfg.UseSessionForName
 	useBrowser := cfg.UseBrowserInfoForName
@@ -157,9 +166,10 @@ func ValidateStorageKey(key string) error {
 //
 // Segments mirror PHP ChunkStorage's 4-character shard + 32-character chunking:
 //
-//	DirectoryForKey(key)      -> <chunksDir>/<key[0:4]>/<key[4:36]>/<key[36:64]>
-//	PartPathForKey(key, idx)  -> <chunksDir>/<key[0:4]>/<key[4:36]>/<key[36:64]>/<idx>.part
-//	MergedPathForKey(key)     -> <chunksDir>/<key[0:4]>/<key[4:36]>/<key[36:64]>.part
+//	DirectoryForKey(key)              -> <chunksDir>/<key[0:4]>/<key[4:36]>/<key[36:64]>
+//	PartPathForKey(key, idx)          -> <chunksDir>/<key[0:4]>/<key[4:36]>/<key[36:64]>/<idx>.part
+//	MergedPathForKey(key)             -> <chunksDir>/<key[0:4]>/<key[4:36]>/<key[36:64]>.part
+//	MergedGenerationPathForKey(k, g)  -> <chunksDir>/<key[0:4]>/<key[4:36]>/<key[36:64]>-<g>.part
 type StorageLayout struct {
 	chunksDir string
 }
@@ -215,7 +225,7 @@ func (l StorageLayout) PartPathForKey(key string, chunkIndex int) (string, error
 	return fmt.Sprintf("%s/%d.%s", dir, chunkIndex, ChunkExtension), nil
 }
 
-// MergedPathForKey returns the path of the merged .part file relative to the
+// MergedPathForKey returns the canonical merged `.part` path relative to the
 // chunks root.
 func (l StorageLayout) MergedPathForKey(key string) (string, error) {
 	segs, err := l.SegmentsForKey(key)
@@ -225,24 +235,28 @@ func (l StorageLayout) MergedPathForKey(key string) (string, error) {
 	return fmt.Sprintf("%s/%s/%s.%s", segs[0], segs[1], segs[2], ChunkExtension), nil
 }
 
-// MetaPathForKey returns the sidecar state path for sequential uploads relative
-// to the chunks root.
+// MergedGenerationPathForKey returns an immutable per-generation merged `.part`
+// path relative to the chunks root so a later upload generation cannot overwrite
+// a file still held by an earlier consumer.
+func (l StorageLayout) MergedGenerationPathForKey(key, generation string) (string, error) {
+	segs, err := l.SegmentsForKey(key)
+	if err != nil {
+		return "", err
+	}
+	if !isLowerHex(generation) || len(generation) < 8 || len(generation) > 32 {
+		return "", newError(ErrInvalidPath, "generation", "generation token must be lowercase hex", http.StatusBadRequest, nil)
+	}
+	return fmt.Sprintf("%s/%s/%s-%s.%s", segs[0], segs[1], segs[2], generation, ChunkExtension), nil
+}
+
+// MetaPathForKey returns the upload manifest `.state` path relative to the
+// chunks root.
 func (l StorageLayout) MetaPathForKey(key string) (string, error) {
 	dir, err := l.DirectoryForKey(key)
 	if err != nil {
 		return "", err
 	}
 	return dir + "/.state", nil
-}
-
-// CompletedMarkerPathForKey returns the completion marker path for parallel
-// uploads relative to the chunks root.
-func (l StorageLayout) CompletedMarkerPathForKey(key string) (string, error) {
-	segs, err := l.SegmentsForKey(key)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%s/%s/%s.done", segs[0], segs[1], segs[2]), nil
 }
 
 // FullPath prefixes a chunks-root-relative path with ChunksDir (for display or
@@ -253,6 +267,55 @@ func (l StorageLayout) FullPath(rel string) string {
 		return l.chunksDir
 	}
 	return l.chunksDir + "/" + trimmed
+}
+
+// extractUploadKeyFromRelPath parses a 64-hex upload key from a chunks-root-relative
+// path if it matches one of the sharded layouts (`<4>/<32>/<28>/...` or `<4>/<32>/<28>[-<gen>].part`).
+func extractUploadKeyFromRelPath(rel string) (string, bool) {
+	segs := strings.Split(rel, "/")
+	if len(segs) == 4 && len(segs[0]) == UploadShardLength && len(segs[1]) == UploadSegmentLength && len(segs[2]) == 28 {
+		candidate := segs[0] + segs[1] + segs[2]
+		if ValidateStorageKey(candidate) == nil {
+			return candidate, true
+		}
+	}
+	if len(segs) == 3 && len(segs[0]) == UploadShardLength && len(segs[1]) == UploadSegmentLength {
+		base := segs[2]
+		if strings.HasSuffix(base, "."+ChunkExtension) {
+			stem := strings.TrimSuffix(base, "."+ChunkExtension)
+			prefix, _, _ := strings.Cut(stem, "-")
+			if len(prefix) == 28 {
+				candidate := segs[0] + segs[1] + prefix
+				if ValidateStorageKey(candidate) == nil {
+					return candidate, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// isRecognizedUploadDir reports whether relDir is a 64-hex sharded upload directory
+// (`<4hex>/<32hex>/<28hex>`).
+func isRecognizedUploadDir(relDir string) bool {
+	segs := strings.Split(relDir, "/")
+	if len(segs) != 3 || len(segs[0]) != UploadShardLength || len(segs[1]) != UploadSegmentLength || len(segs[2]) != 28 {
+		return false
+	}
+	return ValidateStorageKey(segs[0]+segs[1]+segs[2]) == nil
+}
+
+func isLowerHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func md5Hex(s string) string {
