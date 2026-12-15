@@ -62,11 +62,11 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-chunk-upload/blob/mai
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-chunk-upload` | none | — | — | 1.27 |
+| `github.com/bowerbird-si/laravel-go-chunk-upload` | `go.laravel.com` v0.3.0 | v0.3.0 | v0.3.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-15 tests · 0 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
+21 tests · 0 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
