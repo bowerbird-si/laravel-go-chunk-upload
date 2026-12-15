@@ -66,10 +66,13 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-chunk-upload/blob/mai
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-2 tests · 0 PHP fixtures (counted by `kit readme`)
+15 tests · 0 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-rust-chunk-upload`](https://github.com/bowerbird-si/laravel-rust-chunk-upload): the Rust version of this package.
 <!-- /kit:related -->
 
 ## Contributing
