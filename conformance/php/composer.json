@@ -1,0 +1,13 @@
+{
+    "name": "bowerbird-si/laravel-go-chunk-upload-conformance",
+    "description": "The PHP oracle for laravel-go-chunk-upload's conformance fixtures.",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": "^8.4",
+        "pion/laravel-chunk-upload": "v1.6.3"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

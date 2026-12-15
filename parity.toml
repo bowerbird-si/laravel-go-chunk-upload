@@ -1,0 +1,41 @@
+# The PHP parity contract for this port. Format: the kit's parity/README.md.
+# Validate with `scripts/kit parity validate`; the README's parity table is generated from it.
+schema = 1
+
+[upstream]
+package = "pion/laravel-chunk-upload"
+version = "1.6.3"
+commit = "ad62bc5ec4587f86f0a27edff79e31f8b853b106"     # the full commit SHA of that release
+license = "MIT"
+url = "https://github.com/pionl/laravel-chunk-upload"
+
+[environment]
+# The normative PHP environment, pinned by digest. Fixtures generated elsewhere are not committed.
+image = "dunglas/frankenphp:1.13.1-php8.4-bookworm@sha256:433c1d21d37e256069cd65fbb475cc0d2f75240e49a20584712bbe155b033814"
+php = "8.4"
+
+[environment.packages]
+"pion/laravel-chunk-upload" = "v1.6.3"
+
+[regenerate]
+setup = "install-php-extensions @composer >/dev/null"
+command = "conformance/generate.sh"
+outputs = ["conformance/fixtures"]
+
+[fixtures]
+count = 0
+source = "self"
+
+[parity]
+level = "partial"
+verified = 2026-12-15
+
+# One row per upstream ability, all `planned` at first. Mark at least one row core = true.
+# A covered ability names specific tests or cases, for example:
+# tests = ["tests/limit.rs::multibyte_ellipsis", "conformance/cases/str.json#limit-multibyte"]
+# See the php-parity skill.
+[[ability]]
+id = "example"
+upstream = "Replace with the first ability of pion/laravel-chunk-upload"
+status = "planned"
+core = true

@@ -1,0 +1,3 @@
+/conformance/php/vendor
+*.test
+*.out

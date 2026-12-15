@@ -1,0 +1,275 @@
+# Managed by kit upgrade. Dispatch from main after the release PR is merged and green.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version in X.Y.Z form
+        required: true
+        type: string
+      recover:
+        description: Finish a release from existing verified tags.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  KIT_SHA: 9f341458eac10a9f8cda5a7d7efe4f4950c8a3a0 # kit-v0.3.24
+  VERSION: ${{ inputs.version }}
+
+concurrency:
+  group: release
+
+jobs:
+  verify:
+    if: inputs.recover == false && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.verify.outputs.commit }}
+      attempt: ${{ steps.verify.outputs.attempt }}
+      digest: ${{ steps.verify.outputs.digest }}
+    steps:
+      - name: Check out the package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: package
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: package/go.mod
+          cache: false
+      - name: Verify the release
+        id: verify
+        env:
+          KIT_GITHUB_READ_TOKEN: ${{ github.token }}
+          GOPROXY: https://proxy.golang.org
+        run: |
+          python3 -I kit/bin/kit --root package release verify --version "$VERSION"
+
+  tag:
+    if: inputs.recover == false
+    needs: verify
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      VERIFY_ATTEMPT: ${{ needs.verify.outputs.attempt }}
+      VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
+      VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+    steps:
+      - name: Check out the package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          path: package
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Prepare the tag receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I kit/bin/kit --root package release publish --version "$VERSION" --stage prepare-tag \
+            --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" \
+            --receipt "$RUNNER_TEMP/receipt.json"
+      - name: Upload the tag receipt
+        id: receipt
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-receipt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt.json
+          if-no-files-found: error
+          overwrite: false
+      - name: Claim and verify the release tags
+        id: claim
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECEIPT_ARTIFACT: ${{ steps.receipt.outputs.artifact-id }}
+          RECEIPT_DIGEST: ${{ steps.receipt.outputs.artifact-digest }}
+        run: |
+          python3 -I kit/bin/kit --root package release publish --version "$VERSION" --stage tag --commit "$VERIFIED_COMMIT"
+
+  consumer:
+    needs: [verify, tag, recover]
+    if: >-
+      always() && !cancelled() &&
+      ((inputs.recover && needs.recover.result == 'success') ||
+       (inputs.recover == false && needs.verify.result == 'success' && needs.tag.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RECOVER: ${{ inputs.recover }}
+      VERIFIED_COMMIT: ${{ inputs.recover && needs.recover.outputs.commit || needs.verify.outputs.commit }}
+      VERIFIED_RUN_ID: ${{ needs.recover.outputs.run-id }}
+      TAG_ATTEMPT: ${{ needs.recover.outputs.attempt }}
+      RECEIPT_ARTIFACT: ${{ needs.recover.outputs.receipt }}
+      RECEIPT_DIGEST: ${{ needs.recover.outputs.receipt-digest }}
+    steps:
+      - name: Check out the package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.recover && needs.recover.outputs.commit || needs.verify.outputs.commit }}
+          path: package
+          fetch-depth: ${{ inputs.recover && '0' || '1' }}
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: package/go.mod
+          cache: false
+      - name: Build a clean consumer against the public Go proxy
+        env:
+          KIT_GITHUB_READ_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ inputs.recover && github.token || '' }}
+        run: |
+          mode=()
+          if [[ "$RECOVER" == true ]]; then mode+=(--recover); fi
+          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" --stage consumer \
+            --commit "$VERIFIED_COMMIT"
+
+  recover:
+    if: inputs.recover && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      finalize: ${{ steps.recover.outputs.finalize }}
+      commit: ${{ steps.recover.outputs.commit }}
+      run-id: ${{ steps.recover.outputs.run_id }}
+      attempt: ${{ steps.recover.outputs.attempt }}
+      receipt: ${{ steps.recover.outputs.receipt }}
+      receipt-digest: ${{ steps.recover.outputs.receipt_digest }}
+    steps:
+      - name: Check out the dispatch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: package
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: package/go.mod
+          cache: false
+      - name: Check the release receipt and registry state
+        id: recover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_GITHUB_READ_TOKEN: ${{ github.token }}
+        run: python3 -I kit/bin/kit --root package release recover --version "$VERSION"
+
+  finalize:
+    needs: [verify, tag, consumer, recover]
+    if: >-
+      always() && !cancelled() &&
+      ((inputs.recover && needs.recover.result == 'success' && needs.consumer.result == 'success' &&
+        needs.recover.outputs.finalize == 'true') ||
+       (inputs.recover == false && needs.verify.result == 'success' &&
+        needs.tag.result == 'success' && needs.consumer.result == 'success'))
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+      attestations: write
+      id-token: write
+    env:
+      RECOVER: ${{ inputs.recover }}
+      VERIFIED_RUN_ID: ${{ needs.recover.outputs.run-id }}
+      RECEIPT_ARTIFACT: ${{ needs.recover.outputs.receipt }}
+      RECEIPT_DIGEST: ${{ needs.recover.outputs.receipt-digest }}
+      TAG_ATTEMPT: ${{ needs.recover.outputs.attempt }}
+      VERIFIED_COMMIT: ${{ inputs.recover && needs.recover.outputs.commit || needs.verify.outputs.commit }}
+    steps:
+      - name: Check out the package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.recover && needs.recover.outputs.commit || needs.verify.outputs.commit }}
+          path: package
+          fetch-depth: ${{ inputs.recover && '0' || '1' }}
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Archive the verified commit
+        id: prepare
+        env:
+          KIT_GITHUB_READ_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ inputs.recover && github.token || '' }}
+        run: |
+          mode=()
+          if [[ "$RECOVER" == true ]]; then mode+=(--recover); fi
+          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" --stage archive \
+            --commit "$VERIFIED_COMMIT" --artifacts "$RUNNER_TEMP/release-artifacts"
+      - name: Attest the release artifacts
+        if: inputs.recover == false
+        uses: actions/attest-build-provenance@e4d4f7c39adfa4c260fb5c147f0622000aa14b99 # v4.0.0
+        with:
+          subject-path: ${{ runner.temp }}/release-artifacts/source-v${{ inputs.version }}.tar.gz
+      - name: Attest the recovered release artifacts
+        if: inputs.recover && steps.prepare.outputs.finalize == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-artifacts/source-v${{ inputs.version }}.tar.gz
+          predicate-type: https://github.com/bowerbird-si/package-kit/attestations/release-recovery/v1
+          predicate-path: ${{ steps.prepare.outputs.predicate }}
+      - name: Publish the GitHub release
+        if: inputs.recover == false || steps.prepare.outputs.finalize == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_DIGEST: ${{ steps.prepare.outputs.digest }}
+        run: |
+          mode=()
+          if [[ "$RECOVER" == true ]]; then mode+=(--recover); fi
+          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" \
+            --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts"
