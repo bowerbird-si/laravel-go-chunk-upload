@@ -11,7 +11,7 @@ slug = "go-chunk-upload"
 language = "go"
 kind = "port"
 description = "Go port of pion/laravel-chunk-upload: resumable chunked file uploads for multiple JS upload libraries. Community package, not affiliated with Laravel."
-status = "pre-release"          # pre-release until the first release, then alpha | beta | stable
+status = "alpha"                # pre-release until the first release, then alpha | beta | stable
 laravel = true
 maintenance = "active"          # active | maintenance | unmaintained
 security_sensitive = true
@@ -19,7 +19,7 @@ trust_line = false              # the maintainers' decision; shows the trust lin
 used_in_bowerbird = false       # true only when Bowerbird runs it
 
 [readme]
-listed = false                  # true once the package's listing on oss.bowerbird.si is approved; the site lists only packages with true
+listed = true                  # true once the package's listing on oss.bowerbird.si is approved; the site lists only packages with true
 scorecard_badge = false         # true once an OpenSSF Scorecard report is published
 # twin = "goblade"       # optional, for Rust and Go packages with different names
 
