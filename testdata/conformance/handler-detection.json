@@ -1,0 +1,142 @@
+{
+    "schema": 1,
+    "cases": [
+        {
+            "id": "detect-single-empty-request",
+            "handler": "SingleUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-content-range-valid",
+            "handler": "ContentRangeUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-content-range-invalid-format-falls-back",
+            "handler": "SingleUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-content-range-overflow-error",
+            "handler": null,
+            "error": {
+                "class": "ContentRangeValueToLargeException",
+                "message": "The content range value is to large",
+                "code": 500
+            }
+        },
+        {
+            "id": "detect-plupload-chunks-in-request",
+            "handler": "ChunksInRequestUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-plupload-missing-chunks-falls-back",
+            "handler": "SingleUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-flowjs-form",
+            "handler": "FlowJSUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-flowjs-partial-falls-back",
+            "handler": "SingleUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-resumablejs-form",
+            "handler": "ResumableJSUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-resumablejs-query",
+            "handler": "ResumableJSUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-dropzone-valid",
+            "handler": "DropZoneUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-dropzone-partial-falls-back",
+            "handler": "SingleUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-simple-uploader",
+            "handler": "ChunksInRequestSimpleUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-ng-file-upload-valid",
+            "handler": "NgFileUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-ng-file-upload-non-digit-falls-back",
+            "handler": "SingleUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-ng-file-upload-current-exceeds-chunk-size-error",
+            "handler": null,
+            "error": {
+                "class": "ChunkInvalidValueException",
+                "message": "The chunk parameters are invalid",
+                "code": 500
+            }
+        },
+        {
+            "id": "detect-ng-file-upload-negative-chunk-number-error",
+            "handler": null,
+            "error": {
+                "class": "ChunkInvalidValueException",
+                "message": "The chunk parameters are invalid",
+                "code": 500
+            }
+        },
+        {
+            "id": "detect-priority-content-range-over-plupload",
+            "handler": "ContentRangeUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-priority-plupload-over-flowjs",
+            "handler": "ChunksInRequestUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-priority-flowjs-over-resumablejs",
+            "handler": "FlowJSUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-priority-resumablejs-over-dropzone",
+            "handler": "ResumableJSUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-priority-dropzone-over-simple",
+            "handler": "DropZoneUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-priority-simple-over-ng",
+            "handler": "ChunksInRequestSimpleUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-custom-fallback",
+            "handler": "ContentRangeUploadHandler",
+            "error": null
+        },
+        {
+            "id": "detect-override-handlers",
+            "handler": "DropZoneUploadHandler",
+            "error": null
+        }
+    ]
+}

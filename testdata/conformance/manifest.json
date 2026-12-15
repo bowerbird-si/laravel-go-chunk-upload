@@ -1,0 +1,27 @@
+{
+    "format_version": 1,
+    "generator": "conformance/php/generate.php",
+    "php": "8.5.12",
+    "packages": {
+        "illuminate/config": "v13.46.0",
+        "illuminate/console": "v13.46.0",
+        "illuminate/container": "v13.46.0",
+        "illuminate/filesystem": "v13.46.0",
+        "illuminate/http": "v13.46.0",
+        "illuminate/session": "v13.46.0",
+        "illuminate/support": "v13.46.0",
+        "league/flysystem": "3.36.0",
+        "league/flysystem-local": "3.35.3",
+        "pion/laravel-chunk-upload": "v1.6.3",
+        "symfony/console": "v8.2.1",
+        "symfony/http-foundation": "v8.2.1"
+    },
+    "files": {
+        "config-defaults.json": 12,
+        "handler-detection.json": 25,
+        "handler-behavior.json": 27,
+        "save-flows.json": 9,
+        "storage-and-clear.json": 6
+    },
+    "total_cases": 79
+}

@@ -1,0 +1,72 @@
+{
+    "schema": 1,
+    "cases": [
+        {
+            "id": "config-storage-chunks",
+            "path": "storage.chunks",
+            "default": "chunks"
+        },
+        {
+            "id": "config-storage-disk",
+            "path": "storage.disk",
+            "default": "local"
+        },
+        {
+            "id": "config-clear-timestamp",
+            "path": "clear.timestamp",
+            "default": "-3 HOURS"
+        },
+        {
+            "id": "config-clear-schedule-enabled",
+            "path": "clear.schedule.enabled",
+            "default": true
+        },
+        {
+            "id": "config-clear-schedule-cron",
+            "path": "clear.schedule.cron",
+            "default": "25 * * * *"
+        },
+        {
+            "id": "config-chunk-name-use-session",
+            "path": "chunk.name.use.session",
+            "default": true
+        },
+        {
+            "id": "config-chunk-name-use-browser",
+            "path": "chunk.name.use.browser",
+            "default": false
+        },
+        {
+            "id": "config-logging-enabled",
+            "path": "logging.enabled",
+            "default": false
+        },
+        {
+            "id": "config-handlers-custom",
+            "path": "handlers.custom",
+            "default": []
+        },
+        {
+            "id": "config-handlers-override",
+            "path": "handlers.override",
+            "default": []
+        },
+        {
+            "id": "factory-default-handler-order",
+            "handlers": [
+                "ContentRangeUploadHandler",
+                "ChunksInRequestUploadHandler",
+                "FlowJSUploadHandler",
+                "ResumableJSUploadHandler",
+                "DropZoneUploadHandler",
+                "ChunksInRequestSimpleUploadHandler",
+                "NgFileUploadHandler"
+            ]
+        },
+        {
+            "id": "command-clear-signature",
+            "name": "uploads:clear",
+            "description": "Clears the chunks upload directory. Deletes only .part objects."
+        }
+    ]
+}

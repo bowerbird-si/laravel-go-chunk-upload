@@ -5,37 +5,386 @@ schema = 1
 [upstream]
 package = "pion/laravel-chunk-upload"
 version = "1.6.3"
-commit = "ad62bc5ec4587f86f0a27edff79e31f8b853b106"     # the full commit SHA of that release
+commit = "ad62bc5ec4587f86f0a27edff79e31f8b853b106"
 license = "MIT"
 url = "https://github.com/pionl/laravel-chunk-upload"
 
-[environment]
-# The normative PHP environment, pinned by digest. Fixtures generated elsewhere are not committed.
-image = "dunglas/frankenphp:1.13.1-php8.4-bookworm@sha256:433c1d21d37e256069cd65fbb475cc0d2f75240e49a20584712bbe155b033814"
-php = "8.4"
-
-[environment.packages]
-"pion/laravel-chunk-upload" = "v1.6.3"
-
-[regenerate]
-setup = "install-php-extensions @composer >/dev/null"
-command = "conformance/generate.sh"
-outputs = ["conformance/fixtures"]
-
 [fixtures]
-count = 0
-source = "self"
+# The fixtures come from their owner, the Rust port of pion/laravel-chunk-upload.
+# `scripts/kit parity sync` copies them into `path`; ability ids are shared.
+count = 79
+source = "github.com/bowerbird-si/laravel-rust-chunk-upload@2ffbcb4681e9b6647a58c3371fdb45194df25bd6:conformance/fixtures"
+path = "testdata/conformance"
 
 [parity]
-level = "partial"
+level = "full"
 verified = 2026-12-15
 
-# One row per upstream ability, all `planned` at first. Mark at least one row core = true.
-# A covered ability names specific tests or cases, for example:
-# tests = ["tests/limit.rs::multibyte_ellipsis", "conformance/cases/str.json#limit-multibyte"]
-# See the php-parity skill.
+# ---------------------------------------------------------------------------
+# Configuration defaults (config/chunk-upload.php)
+# ---------------------------------------------------------------------------
+
 [[ability]]
-id = "example"
-upstream = "Replace with the first ability of pion/laravel-chunk-upload"
-status = "planned"
+id = "config.storage_chunks"
+upstream = "config('chunk-upload.storage.chunks') (default 'chunks')"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "security_test.go::TestSecurityPathTraversalNeverEscapesChunksDir",
+  "testdata/conformance/config-defaults.json#config-storage-chunks",
+]
+
+[[ability]]
+id = "config.storage_disk"
+upstream = "config('chunk-upload.storage.disk') (default 'local')"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelchunkupload/conformance_test.go::TestAdapterConfigAndCommandMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-storage-disk",
+]
+
+[[ability]]
+id = "config.clear_timestamp"
+upstream = "config('chunk-upload.clear.timestamp') (default '-3 HOURS')"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelchunkupload/conformance_test.go::TestAdapterConfigAndCommandMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-clear-timestamp",
+]
+
+[[ability]]
+id = "config.clear_schedule_enabled"
+upstream = "config('chunk-upload.clear.schedule.enabled') (default true)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelchunkupload/conformance_test.go::TestAdapterConfigAndCommandMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-clear-schedule-enabled",
+]
+
+[[ability]]
+id = "config.clear_schedule_cron"
+upstream = "config('chunk-upload.clear.schedule.cron') (default '25 * * * *')"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelchunkupload/conformance_test.go::TestAdapterConfigAndCommandMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-clear-schedule-cron",
+]
+
+[[ability]]
+id = "config.chunk_name_use_session"
+upstream = "config('chunk-upload.chunk.name.use.session') (default true)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-chunk-name-use-session",
+]
+
+[[ability]]
+id = "config.chunk_name_use_browser"
+upstream = "config('chunk-upload.chunk.name.use.browser') (default false)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-chunk-name-use-browser",
+]
+
+[[ability]]
+id = "config.logging_enabled"
+upstream = "config('chunk-upload.logging.enabled') / CHUNK_UPLOAD_LOGGING_ENABLED (default false)"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelchunkupload/adapter_test.go::TestConfigEnvParsingAndFailClosedStartup",
+  "testdata/conformance/config-defaults.json#config-logging-enabled",
+]
+
+[[ability]]
+id = "config.handlers_custom"
+upstream = "config('chunk-upload.handlers.custom') (default [])"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelchunkupload/adapter_test.go::TestHandlerRegistrationCustomAndOverride",
+  "testdata/conformance/config-defaults.json#config-handlers-custom",
+]
+
+[[ability]]
+id = "config.handlers_override"
+upstream = "config('chunk-upload.handlers.override') (default [])"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "conformance_test.go::TestHandlerDetectionMatchesPHPFixtures",
+  "laravelchunkupload/adapter_test.go::TestHandlerRegistrationCustomAndOverride",
+  "testdata/conformance/config-defaults.json#config-handlers-override",
+]
+
+# ---------------------------------------------------------------------------
+# HandlerFactory & Handlers
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "factory.detect_order"
+upstream = "HandlerFactory::classFromRequest() auto-detection priority order and SingleUploadHandler fallback"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "conformance_test.go::TestHandlerDetectionMatchesPHPFixtures",
+  "testdata/conformance/handler-detection.json#detect-priority-content-range-over-plupload",
+  "testdata/conformance/handler-detection.json#detect-priority-simple-over-ng",
+]
+
+[[ability]]
+id = "factory.custom_and_override"
+upstream = "HandlerFactory::register(), setHandlers(), getHandlers(), and setFallbackHandler()"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestHandlerDetectionMatchesPHPFixtures",
+  "chunkupload_test.go::TestHandlerFactoryDetectionOrderAndCustomization",
+  "testdata/conformance/handler-detection.json#detect-custom-fallback",
+  "testdata/conformance/handler-detection.json#detect-override-handlers",
+]
+
+[[ability]]
+id = "handler.content_range"
+upstream = "ContentRangeUploadHandler (RFC 7233 Content-Range header / Blueimp jQuery-File-Upload)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "security_test.go::TestSecurityContentRangeValidationAndOverlapRejection",
+  "testdata/conformance/handler-behavior.json#content-range-first-chunk",
+  "testdata/conformance/handler-behavior.json#content-range-last-chunk",
+]
+
+[[ability]]
+id = "handler.chunks_in_request"
+upstream = "ChunksInRequestUploadHandler (Plupload 0-based chunk / chunks parameters)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "testdata/conformance/handler-behavior.json#plupload-first-chunk",
+  "testdata/conformance/handler-behavior.json#plupload-last-chunk",
+]
+
+[[ability]]
+id = "handler.chunks_in_request_simple"
+upstream = "ChunksInRequestSimpleUploadHandler (simple-uploader 1-based chunkNumber / totalChunks)"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "testdata/conformance/handler-behavior.json#simple-uploader-first-chunk",
+  "testdata/conformance/handler-behavior.json#simple-uploader-last-chunk",
+]
+
+[[ability]]
+id = "handler.dropzone"
+upstream = "DropZoneUploadHandler (Dropzone.js dzuuid, dzchunkindex, dztotalchunkcount)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "testdata/conformance/handler-behavior.json#dropzone-first-chunk",
+  "testdata/conformance/handler-behavior.json#dropzone-last-chunk",
+]
+
+[[ability]]
+id = "handler.resumable_js"
+upstream = "ResumableJSUploadHandler (Resumable.js resumableIdentifier, resumableChunkNumber, resumableTotalChunks)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "testdata/conformance/handler-behavior.json#resumablejs-first-chunk",
+  "testdata/conformance/handler-behavior.json#resumablejs-last-chunk",
+]
+
+[[ability]]
+id = "handler.flow_js"
+upstream = "FlowJSUploadHandler (Flow.js / ng-flow flowIdentifier, flowChunkNumber, flowTotalChunks)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "testdata/conformance/handler-behavior.json#flowjs-first-chunk",
+  "testdata/conformance/handler-behavior.json#flowjs-last-chunk",
+]
+
+[[ability]]
+id = "handler.ng_file_upload"
+upstream = "NgFileUploadHandler (ng-file-upload _chunkNumber, _totalSize, _chunkSize, _currentChunkSize)"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "conformance_test.go::TestHandlerDetectionMatchesPHPFixtures",
+  "testdata/conformance/handler-behavior.json#ng-file-upload-first-chunk",
+  "testdata/conformance/handler-detection.json#detect-ng-file-upload-current-exceeds-chunk-size-error",
+]
+
+[[ability]]
+id = "handler.single"
+upstream = "SingleUploadHandler fallback for non-chunked uploads"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "testdata/conformance/handler-behavior.json#single-upload-defaults",
+]
+
+# ---------------------------------------------------------------------------
+# Chunk naming and sharded storage layout
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "naming.chunk_file_name"
+upstream = "AbstractHandler::createChunkFileName() builds chunk filenames from handler ID, filename MD5, session/browser scope, and client identifier"
+status = "diverged"
+core = true
+reason = "On-disk storage keys are derived from a lowercase SHA-256 hex digest of the upload identity rather than embedding client-supplied identifiers or session strings in filesystem paths; logical ChunkFileName() formatting and session-to-browser fallback match PHP."
+tests = [
+  "conformance_test.go::TestHandlerBehaviorMatchesPHPFixtures",
+  "security_test.go::TestSecurityPathTraversalNeverEscapesChunksDir",
+  "testdata/conformance/handler-behavior.json#flowjs-session-fallback-to-browser",
+]
+
+[[ability]]
+id = "storage.directory_sharding"
+upstream = "ChunkStorage::directoryForFile() and mergedFilePathForFile() shard upload paths into 4-char and 32-char segments"
+status = "diverged"
+core = true
+reason = "Upload directories and merged .part paths shard the 64-character SHA-256 hex storage key (4/32/28 hex segments) so client strings can never inject traversal segments or invalid path characters."
+tests = [
+  "conformance_test.go::TestStorageAndClearMatchPHPFixtures",
+  "security_test.go::TestSecurityPathTraversalNeverEscapesChunksDir",
+  "testdata/conformance/storage-and-clear.json#storage-shard-long-id",
+]
+
+# ---------------------------------------------------------------------------
+# FileReceiver and Save flows
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "receiver.file_receiver"
+upstream = "FileReceiver::isUploaded() and receive() dispatch uploads and return false when missing"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestSaveFlowsMatchPHPFixtures",
+  "testdata/conformance/save-flows.json#save-missing-file",
+]
+
+[[ability]]
+id = "save.single"
+upstream = "SingleSave returns finished UploadedFile immediately with 100% progress"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestSaveFlowsMatchPHPFixtures",
+  "testdata/conformance/save-flows.json#save-single-upload",
+]
+
+[[ability]]
+id = "save.sequential_chunk"
+upstream = "ChunkSave + FileMerger append sequential chunks, reset on first chunk, and finalize on last chunk"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestSaveFlowsMatchPHPFixtures",
+  "security_test.go::TestSecurityContentRangeValidationAndOverlapRejection",
+  "testdata/conformance/save-flows.json#save-content-range-sequential",
+  "testdata/conformance/save-flows.json#save-plupload-sequential-with-restart",
+]
+
+[[ability]]
+id = "save.parallel_chunk"
+upstream = "ParallelSave stores parallel/out-of-order parts, computes floor percentage, sorts numerically, and merges atomically"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestSaveFlowsMatchPHPFixtures",
+  "security_test.go::TestSecurityParallelMergeAtomicUnderConcurrency",
+  "testdata/conformance/save-flows.json#save-dropzone-parallel-out-of-order",
+  "testdata/conformance/save-flows.json#save-resumablejs-parallel-ten-chunks-natural-sort",
+  "testdata/conformance/save-flows.json#save-flowjs-parallel",
+]
+
+[[ability]]
+id = "save.responses"
+upstream = "In-progress JSON response ({done, status}) and JS library response helpers (Resumable/Flow testChunks, Blueimp files)"
+status = "covered"
+core = true
+tests = [
+  "chunkupload_test.go::TestContentRangeEndToEndAndResponse",
+  "chunkupload_test.go::TestParallelHandlersOutOfOrderAndHasChunk",
+  "laravelchunkupload/adapter_test.go::TestLaravelAdapterContentRangeAndResumableProbe",
+]
+
+# ---------------------------------------------------------------------------
+# Storage cleanup, console command, and service provider
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "storage.old_chunk_files"
+upstream = "ChunkStorage::oldChunkFiles() and deleteEmptyDirectories() scan recursively, match .part files older than clear.timestamp, and clean empty parents"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestStorageAndClearMatchPHPFixtures",
+  "security_test.go::TestSecurityClearIgnoresSymlinksAndStaysInsideChunksDir",
+  "testdata/conformance/storage-and-clear.json#clear-mixed-tree-preserves-non-part-and-unrelated-empty-dirs",
+]
+
+[[ability]]
+id = "command.clear_chunks"
+upstream = "ClearChunksCommand (uploads:clear) deletes stale .part files and reports cleared count"
+status = "covered"
+core = true
+tests = [
+  "laravelchunkupload/conformance_test.go::TestAdapterConfigAndCommandMatchPHPFixtures",
+  "laravelchunkupload/adapter_test.go::TestClearChunksCommandAndSchedulerRegistration",
+  "testdata/conformance/config-defaults.json#command-clear-signature",
+  "testdata/conformance/storage-and-clear.json#clear-mixed-tree-preserves-non-part-and-unrelated-empty-dirs",
+]
+
+[[ability]]
+id = "provider.service_provider"
+upstream = "ChunkUploadServiceProvider registers config, ChunkStorage, FileReceiver, uploads:clear command, scheduler task, and handler registry"
+status = "covered"
+core = true
+tests = [
+  "laravelchunkupload/adapter_test.go::TestLaravelAdapterEndToEndDropzoneAndStore",
+  "laravelchunkupload/adapter_test.go::TestClearChunksCommandAndSchedulerRegistration",
+  "laravelchunkupload/adapter_test.go::TestConfigEnvParsingAndFailClosedStartup",
+  "laravelchunkupload/adapter_test.go::TestHandlerRegistrationCustomAndOverride",
+]
+
+[[ability]]
+id = "provider.publish_config"
+upstream = "ChunkUploadServiceProvider publishes config/chunk-upload.php via vendor:publish"
+status = "diverged"
+core = false
+reason = "Laravel for Go loads typed laravelchunkupload.Config from CHUNK_UPLOAD_* environment variables and Go configure callbacks instead of publishing a PHP config file via vendor:publish."
+tests = [
+  "laravelchunkupload/adapter_test.go::TestConfigEnvParsingAndFailClosedStartup",
+]

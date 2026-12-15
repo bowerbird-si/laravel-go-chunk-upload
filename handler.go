@@ -359,9 +359,6 @@ func (h *ContentRangeHandler) IsFirstChunk() bool { return h.cr.Start == 0 }
 
 // IsLastChunk implements [Handler].
 func (h *ContentRangeHandler) IsLastChunk() bool {
-	if !h.chunked {
-		return false
-	}
 	return h.cr.End >= h.cr.Total-1
 }
 
@@ -878,6 +875,7 @@ type DropZoneHandler struct {
 	originalName   string
 	cfg            Config
 	fileUUID       string
+	hasUUID        bool
 	currentChunk   int
 	totalChunks    int
 	percentageDone int
@@ -905,11 +903,13 @@ func DropZoneRegistration() HandlerRegistration {
 // Matches PHP DropZoneUploadHandler defaults when constructed without request params
 // (currentChunk=1, totalChunks=1).
 func NewDropZoneHandler(req *Request, originalName string, cfg Config) *DropZoneHandler {
+	uuid, hasUUID := req.Param(ParamDropZoneUUID)
 	h := &DropZoneHandler{
 		req:          req,
 		originalName: originalName,
 		cfg:          cfg,
-		fileUUID:     req.Input(ParamDropZoneUUID, ""),
+		fileUUID:     uuid,
+		hasUUID:      hasUUID,
 		currentChunk: 1,
 		totalChunks:  1,
 	}
@@ -977,8 +977,12 @@ func (h *DropZoneHandler) SetPercentageDone(pct int) { h.percentageDone = pct }
 // ChunkFileName implements [Handler].
 func (h *DropZoneHandler) ChunkFileName() string {
 	idx := h.currentChunk
-	uuid := h.fileUUID
-	return CreateChunkFileName(h.ID(), h.originalName, h.req, h.cfg, &uuid, &idx)
+	var uuidPtr *string
+	if h.hasUUID {
+		uuid := h.fileUUID
+		uuidPtr = &uuid
+	}
+	return CreateChunkFileName(h.ID(), h.originalName, h.req, h.cfg, uuidPtr, &idx)
 }
 
 // UploadKey implements [Handler].
@@ -1141,6 +1145,7 @@ func NewNgFileUploadHandler(req *Request, originalName string, cfg Config) *NgFi
 			req:          req,
 			originalName: originalName,
 			cfg:          cfg,
+			currentChunk: 1,
 		},
 	}
 	if rawNum, ok := req.Param(ParamNgChunkNumber); ok {

@@ -1,0 +1,60 @@
+{
+    "schema": 1,
+    "cases": [
+        {
+            "id": "storage-shard-short-id",
+            "file_id": "abcd",
+            "directory": "chunks/abcd/abcd/",
+            "merged_file_path": "chunks/abcd/abcd.part"
+        },
+        {
+            "id": "storage-shard-long-id",
+            "file_id": "abcdeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "directory": "chunks/abcd/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/eeeeeeee/",
+            "merged_file_path": "chunks/abcd/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/eeeeeeee.part"
+        },
+        {
+            "id": "storage-shard-sanitized-chars",
+            "file_id": "ab/c:d?e",
+            "directory": "chunks/ab_c/_d_e/",
+            "merged_file_path": "chunks/ab_c/_d_e.part"
+        },
+        {
+            "id": "clear-no-old-files",
+            "exit_code": 0,
+            "output": "Chunks: no old files",
+            "remaining_tree": [
+                "chunks/",
+                "chunks/fres/",
+                "chunks/fres/upload/",
+                "chunks/fres/upload/recent.part"
+            ]
+        },
+        {
+            "id": "clear-single-old-file",
+            "exit_code": 0,
+            "output": "Chunks: cleared 1 file",
+            "remaining_tree": [
+                "chunks/"
+            ]
+        },
+        {
+            "id": "clear-mixed-tree-preserves-non-part-and-unrelated-empty-dirs",
+            "exit_code": 0,
+            "output": "Chunks: cleared 2 files",
+            "remaining_tree": [
+                "chunks/",
+                "chunks/fres/",
+                "chunks/fres/huploadnow/",
+                "chunks/fres/huploadnow/recent.part",
+                "chunks/fres/huploadnow/recent.txt",
+                "chunks/manual-empty/",
+                "chunks/manual-empty/inner-empty/",
+                "chunks/stal/",
+                "chunks/stal/ekeepdir/",
+                "chunks/stal/ekeepdir/keep.txt",
+                "chunks/standalone-empty/"
+            ]
+        }
+    ]
+}

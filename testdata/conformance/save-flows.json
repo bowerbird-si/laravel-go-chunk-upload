@@ -1,0 +1,248 @@
+{
+    "schema": 1,
+    "cases": [
+        {
+            "id": "save-missing-file",
+            "is_uploaded": false,
+            "receive_returned_false": true
+        },
+        {
+            "id": "save-single-upload",
+            "steps": [
+                {
+                    "handler": "SingleUploadHandler",
+                    "is_finished": true,
+                    "is_valid": true,
+                    "percentage_done": 100,
+                    "client_original_name": "single.txt",
+                    "final_size": 19
+                }
+            ],
+            "final_content": "hello single upload"
+        },
+        {
+            "id": "save-content-range-sequential",
+            "steps": [
+                {
+                    "handler": "ContentRangeUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 27
+                },
+                {
+                    "handler": "ContentRangeUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 60
+                },
+                {
+                    "handler": "ContentRangeUploadHandler",
+                    "is_finished": true,
+                    "is_valid": true,
+                    "percentage_done": 94,
+                    "client_original_name": "range.txt",
+                    "final_size": 15
+                }
+            ],
+            "final_content": "AAAAABBBBBCCCCC"
+        },
+        {
+            "id": "save-plupload-sequential-with-restart",
+            "steps": [
+                {
+                    "handler": "ChunksInRequestUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 50
+                },
+                {
+                    "handler": "ChunksInRequestUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 50
+                },
+                {
+                    "handler": "ChunksInRequestUploadHandler",
+                    "is_finished": true,
+                    "is_valid": true,
+                    "percentage_done": 100,
+                    "client_original_name": "plupload.txt",
+                    "final_size": 12
+                }
+            ],
+            "final_content": "FIRST-SECOND"
+        },
+        {
+            "id": "save-simple-uploader-sequential",
+            "steps": [
+                {
+                    "handler": "ChunksInRequestSimpleUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 34
+                },
+                {
+                    "handler": "ChunksInRequestSimpleUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 67
+                },
+                {
+                    "handler": "ChunksInRequestSimpleUploadHandler",
+                    "is_finished": true,
+                    "is_valid": true,
+                    "percentage_done": 100,
+                    "client_original_name": "simple.txt",
+                    "final_size": 13
+                }
+            ],
+            "final_content": "one-two-three"
+        },
+        {
+            "id": "save-ng-file-upload-sequential",
+            "steps": [
+                {
+                    "handler": "NgFileUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 34
+                },
+                {
+                    "handler": "NgFileUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 67
+                },
+                {
+                    "handler": "NgFileUploadHandler",
+                    "is_finished": true,
+                    "is_valid": true,
+                    "percentage_done": 100,
+                    "client_original_name": "ng.txt",
+                    "final_size": 10
+                }
+            ],
+            "final_content": "1234567890"
+        },
+        {
+            "id": "save-dropzone-parallel-out-of-order",
+            "steps": [
+                {
+                    "handler": "DropZoneUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 33
+                },
+                {
+                    "handler": "DropZoneUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 66
+                },
+                {
+                    "handler": "DropZoneUploadHandler",
+                    "is_finished": true,
+                    "is_valid": true,
+                    "percentage_done": 100,
+                    "client_original_name": "dz.txt",
+                    "final_size": 13
+                }
+            ],
+            "final_content": "ONE-TWO-THREE"
+        },
+        {
+            "id": "save-resumablejs-parallel-ten-chunks-natural-sort",
+            "steps": [
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 10
+                },
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 20
+                },
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 30
+                },
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 40
+                },
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 50
+                },
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 60
+                },
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 70
+                },
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 80
+                },
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 90
+                },
+                {
+                    "handler": "ResumableJSUploadHandler",
+                    "is_finished": true,
+                    "is_valid": true,
+                    "percentage_done": 100,
+                    "client_original_name": "res10.txt",
+                    "final_size": 31
+                }
+            ],
+            "final_content": "[1][2][3][4][5][6][7][8][9][10]"
+        },
+        {
+            "id": "save-flowjs-parallel",
+            "steps": [
+                {
+                    "handler": "FlowJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 33
+                },
+                {
+                    "handler": "FlowJSUploadHandler",
+                    "is_finished": false,
+                    "is_valid": true,
+                    "percentage_done": 66
+                },
+                {
+                    "handler": "FlowJSUploadHandler",
+                    "is_finished": true,
+                    "is_valid": true,
+                    "percentage_done": 100,
+                    "client_original_name": "flow.txt",
+                    "final_size": 13
+                }
+            ],
+            "final_content": "START-MID-END"
+        }
+    ]
+}
