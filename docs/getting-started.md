@@ -5,7 +5,7 @@ Install `laravel-go-chunk-upload`, register the package in your Laravel for Go a
 ## Prerequisites
 
 - Go 1.27 or newer
-- A Laravel for Go application using `go.laravel.com` v0.3.0 (optional if you use only the stdlib core package `chunkupload`)
+- A Laravel for Go application using `go.laravel.com` v0.4.0 (optional if you use only the stdlib core package `chunkupload`)
 
 ## Install
 
